@@ -2,7 +2,7 @@
 
 # 🎨 Patreon Posts
 
-**Pull post metadata from any creator's public Patreon feed and explore it as a polished terminal dashboard, a searchable HTML report, JSON, or CSV.**
+**Pull post metadata from any creator's public Patreon feed and explore it as a polished terminal dashboard, with opt-in HTML report, JSON, and CSV exports.**
 
 ![Python](https://img.shields.io/badge/python-3.9%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/dependencies-none-9ece6a?style=for-the-badge)
@@ -22,12 +22,12 @@
 ## ✨ Features
 
 - 📊 **Terminal dashboard** with totals, a posts-per-day sparkline, a posting-pattern view by hour and weekday, the most-liked posts, and a full post table, all in a Tokyo Night colour scheme.
-- 🌐 **Modern HTML report** that is a single self-contained file with search, filters, sorting, a posting-activity chart, an hour-by-weekday heatmap, and clickable series chips.
+- 🌐 **Modern HTML report** (opt-in with `--html`) that is a single self-contained file with search, filters, sorting, a posting-activity chart, an hour-by-weekday heatmap, and clickable series chips.
 - 🔎 **Single post lookup** that prints a detail panel for one post, or for several at once, including tags, attachments, teaser, embed info and edit time.
 - 🗂️ **Series grouping** that detects shows like "Midnight Garden Devlog" from episode-style titles and reports post counts and average likes and comments for each.
 - 📈 **Change tracking** that remembers the previous run and shows new posts, likes and comments gained, and removed posts.
 - 🕒 **Post times in your local timezone**, plus the original UTC timestamp and weekday in the JSON.
-- 🧰 **Filter, sort and export** with `--search`, `--type`, `--since`, `--series`, `--sort`, `--top`, `--json`, and `--csv`.
+- 🧰 **Filter, sort and export** with `--latest`, `--search`, `--type`, `--since`, `--series`, `--sort`, `--top`, `--json`, and `--csv`.
 - 🪶 **Zero dependencies** because it only uses the Python standard library, and the whole tool is one file.
 - 🎯 **Terminal-friendly details** such as clickable links in supporting terminals, aligned columns at any width, `NO_COLOR` support, and clean output when piped.
 
@@ -42,15 +42,18 @@ python3 patreon_posts.py <creator>
 The `<creator>` can be a vanity name such as `studioaurora`, a full creator URL, or a numeric campaign ID.
 
 ```bash
-# Dashboard in the terminal, plus JSON and HTML files in the current folder
+# Dashboard in the terminal only - no files are written by default
 python3 patreon_posts.py studioaurora
 
-# Fetch more posts and open the HTML report when finished
-python3 patreon_posts.py https://www.patreon.com/studioaurora --max 250 --open
+# Show just the latest 25 posts
+python3 patreon_posts.py studioaurora --latest 25
+
+# Fetch more posts, write the HTML report and open it when finished
+python3 patreon_posts.py https://www.patreon.com/studioaurora --max 250 --html --open
 ```
 
 > [!NOTE]
-> The script only reads metadata that Patreon exposes publicly, such as titles, dates, like and comment counts, tier gating and teaser text. It never fetches or bypasses paywalled content.
+> By default the script writes nothing and only prints to the terminal; pass `--json`, `--html` or `--csv` to export files. It only reads metadata that Patreon exposes publicly, such as titles, dates, like and comment counts, tier gating and teaser text. It never fetches or bypasses paywalled content.
 
 ## 📸 Screenshots
 
@@ -66,7 +69,7 @@ Paste a post link to get a focused panel with timing, engagement, tags, attachme
 
 ### HTML report
 
-Every run also writes a standalone page you can open in any browser, with a posting-activity chart, an hour-by-weekday heatmap, series chips, and live filters that are remembered between visits.
+Pass `--html` to also write a standalone page you can open in any browser, with a posting-activity chart, an hour-by-weekday heatmap, series chips, and live filters that are remembered between visits.
 
 <p align="center">
   <img src="docs/screenshots/html-report.png" alt="HTML report with stats, activity chart, heatmap and post cards" width="860">
@@ -135,6 +138,7 @@ The snapshot lives at `${XDG_DATA_HOME:-~/.local/share}/patreon_posts/<campaign_
 | `target` | A creator URL, vanity name or campaign ID, or one or more post URLs for per-post details |
 | `--post` | Treat bare numeric targets as post IDs |
 | `--max N` | Maximum number of posts to fetch (default `100`) |
+| `--latest N` | Show only the N most recent posts (applied after filters) |
 | `--delay SECONDS` | Pause between requests (default `1.0`) |
 | `--search TEXT` | Only posts whose title or teaser contains the text |
 | `--type TYPE` | Only posts whose type contains the text, such as `video`, `text` or `image` |
@@ -143,15 +147,17 @@ The snapshot lives at `${XDG_DATA_HOME:-~/.local/share}/patreon_posts/<campaign_
 | `--since YYYY-MM-DD` | Only posts published on or after this date |
 | `--sort {date,likes,comments,gain}` | Sort order (default `date`, and `gain` means likes gained since the last run) |
 | `--top N` | Show only N rows in the terminal table |
-| `--json FILE` | JSON output path (default `<creator>_posts.json`) |
-| `--html FILE` | HTML output path (default `<creator>_posts.html`) |
+| `--json [FILE]` | Also write a JSON file (optional path, default `<creator>_posts.json`) |
+| `--html [FILE]` | Also write the HTML report (optional path, default `<creator>_posts.html`) |
 | `--csv FILE` | Also write a CSV file |
-| `--open` | Open the HTML report, or the post pages in single-post mode, in your browser |
+| `--open` | Open the HTML report, or the post pages in single-post mode, in your browser (implies `--html`) |
 | `--no-table` | Skip the terminal dashboard |
 | `--no-history` | Don't read or write the change-tracking snapshot |
 | `--emoji` | Keep emoji in terminal output, which may misalign the table |
 
 ## 📦 Output files
+
+Nothing is written unless you ask for it: pass `--json`, `--html` or `--csv` to produce these.
 
 | File | Contents |
 | --- | --- |
