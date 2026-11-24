@@ -1,0 +1,237 @@
+<div align="center">
+
+# 🎨 Patreon Posts
+
+**Pull post metadata from any creator's public Patreon feed and explore it as a polished terminal dashboard, a searchable HTML report, JSON, or CSV.**
+
+![Python](https://img.shields.io/badge/python-3.9%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)
+![Dependencies](https://img.shields.io/badge/dependencies-none-9ece6a?style=for-the-badge)
+![Single file](https://img.shields.io/badge/single-file-7aa2f7?style=for-the-badge)
+![Metadata only](https://img.shields.io/badge/metadata-only-bb9af7?style=for-the-badge)
+
+[Features](#-features) · [Quick start](#-quick-start) · [Screenshots](#-screenshots) · [Usage](#-usage) · [Options](#-options) · [Output files](#-output-files) · [Troubleshooting](#-troubleshooting)
+
+<br>
+
+<img src="docs/screenshots/terminal-feed.png" alt="Terminal dashboard showing stats, activity, posting pattern, top posts, series and a post table" width="900">
+
+</div>
+
+<br>
+
+## ✨ Features
+
+- 📊 **Terminal dashboard** with totals, a posts-per-day sparkline, a posting-pattern view by hour and weekday, the most-liked posts, and a full post table, all in a Tokyo Night colour scheme.
+- 🌐 **Modern HTML report** that is a single self-contained file with search, filters, sorting, a posting-activity chart, an hour-by-weekday heatmap, and clickable series chips.
+- 🔎 **Single post lookup** that prints a detail panel for one post, or for several at once, including tags, attachments, teaser, embed info and edit time.
+- 🗂️ **Series grouping** that detects shows like "Midnight Garden Devlog" from episode-style titles and reports post counts and average likes and comments for each.
+- 📈 **Change tracking** that remembers the previous run and shows new posts, likes and comments gained, and removed posts.
+- 🕒 **Post times in your local timezone**, plus the original UTC timestamp and weekday in the JSON.
+- 🧰 **Filter, sort and export** with `--search`, `--type`, `--since`, `--series`, `--sort`, `--top`, `--json`, and `--csv`.
+- 🪶 **Zero dependencies** because it only uses the Python standard library, and the whole tool is one file.
+- 🎯 **Terminal-friendly details** such as clickable links in supporting terminals, aligned columns at any width, `NO_COLOR` support, and clean output when piped.
+
+## 🚀 Quick start
+
+```bash
+git clone https://github.com/Lunatic16/patreon-posts-metadata.git
+cd patreon-posts-metadata
+python3 patreon_posts.py <creator>
+```
+
+The `<creator>` can be a vanity name such as `studioaurora`, a full creator URL, or a numeric campaign ID.
+
+```bash
+# Dashboard in the terminal, plus JSON and HTML files in the current folder
+python3 patreon_posts.py studioaurora
+
+# Fetch more posts and open the HTML report when finished
+python3 patreon_posts.py https://www.patreon.com/studioaurora --max 250 --open
+```
+
+> [!NOTE]
+> The script only reads metadata that Patreon exposes publicly, such as titles, dates, like and comment counts, tier gating and teaser text. It never fetches or bypasses paywalled content.
+
+## 📸 Screenshots
+
+The screenshots below use generated sample data for a fictional creator.
+
+### Single post details
+
+Paste a post link to get a focused panel with timing, engagement, tags, attachments and links.
+
+<p align="center">
+  <img src="docs/screenshots/terminal-post.png" alt="Detail panel for a single post" width="860">
+</p>
+
+### HTML report
+
+Every run also writes a standalone page you can open in any browser, with a posting-activity chart, an hour-by-weekday heatmap, series chips, and live filters that are remembered between visits.
+
+<p align="center">
+  <img src="docs/screenshots/html-report.png" alt="HTML report with stats, activity chart, heatmap and post cards" width="860">
+</p>
+
+### Filter by series and use it on mobile
+
+<table align="center">
+  <tr>
+    <td align="center" valign="top"><img src="docs/screenshots/html-report-filtered.png" alt="HTML report filtered to one series" width="560"></td>
+    <td align="center" valign="top"><img src="docs/screenshots/html-report-mobile.png" alt="HTML report on a phone-sized screen" width="220"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Click a series chip to filter the cards</sub></td>
+    <td align="center"><sub>Responsive down to phone width</sub></td>
+  </tr>
+</table>
+
+## 🧭 Usage
+
+```bash
+# Search, filter and sort, then show the top 20 rows in the terminal
+python3 patreon_posts.py studioaurora --search devlog --since 2026-10-15 --sort likes --top 20
+
+# Only one series, exported to CSV
+python3 patreon_posts.py studioaurora --series synthwave --csv synthwave.csv
+
+# Which posts gained the most likes since the last run?
+python3 patreon_posts.py studioaurora --sort gain --top 10
+
+# Details for one post (quote the link so your shell doesn't treat & as a command separator)
+python3 patreon_posts.py 'https://www.patreon.com/studioaurora/posts/some-title-170000111'
+
+# Compare several posts, using bare post IDs, and save them as JSON
+python3 patreon_posts.py 170000111 170000148 --post --json compare.json
+```
+
+### Series grouping
+
+Posts are grouped into a series when their titles follow an episode-style pattern, and a name that appears only once is folded into "Other" so one-off posts don't clutter the view.
+
+| Title | Detected series |
+| --- | --- |
+| `Midnight Garden Devlog EP. 14: Rain system` | Midnight Garden Devlog |
+| `Midnight Garden Devlog EPISODE 14` | Midnight Garden Devlog |
+| `Pixel Tales 1x5 REACTION!` | Pixel Tales |
+| `Synthwave Sessions EP. 8 🎹` | Synthwave Sessions |
+| `Q&A: ask me anything 💬` | *(none, goes to Other)* |
+
+If your creator uses a different naming style, pass your own rule with `--series-regex`, where the first capture group is the series name.
+
+```bash
+python3 patreon_posts.py studioaurora --series-regex '^(.*?) - Part \d+'
+```
+
+### Change tracking
+
+Each run saves a small snapshot of like and comment counts, and the next run compares against it to show new posts, likes and comments gained on existing posts, and posts that disappeared. New posts also get a **NEW** badge in the HTML report, and `--sort gain` ranks posts by likes gained.
+
+The snapshot lives at `${XDG_DATA_HOME:-~/.local/share}/patreon_posts/<campaign_id>.json`, so delete that file to reset the history or pass `--no-history` to skip it for a single run. The first run for a creator only saves the snapshot, so changes appear from the second run onward.
+
+## ⚙️ Options
+
+| Option | Description |
+| --- | --- |
+| `target` | A creator URL, vanity name or campaign ID, or one or more post URLs for per-post details |
+| `--post` | Treat bare numeric targets as post IDs |
+| `--max N` | Maximum number of posts to fetch (default `100`) |
+| `--delay SECONDS` | Pause between requests (default `1.0`) |
+| `--search TEXT` | Only posts whose title or teaser contains the text |
+| `--type TYPE` | Only posts whose type contains the text, such as `video`, `text` or `image` |
+| `--series NAME` | Only posts in a series whose name contains the text |
+| `--series-regex REGEX` | Custom series rule where the first capture group is the series name |
+| `--since YYYY-MM-DD` | Only posts published on or after this date |
+| `--sort {date,likes,comments,gain}` | Sort order (default `date`, and `gain` means likes gained since the last run) |
+| `--top N` | Show only N rows in the terminal table |
+| `--json FILE` | JSON output path (default `<creator>_posts.json`) |
+| `--html FILE` | HTML output path (default `<creator>_posts.html`) |
+| `--csv FILE` | Also write a CSV file |
+| `--open` | Open the HTML report, or the post pages in single-post mode, in your browser |
+| `--no-table` | Skip the terminal dashboard |
+| `--no-history` | Don't read or write the change-tracking snapshot |
+| `--emoji` | Keep emoji in terminal output, which may misalign the table |
+
+## 📦 Output files
+
+| File | Contents |
+| --- | --- |
+| `<creator>_posts.json` | Full structured data for every post, plus a series summary and change-tracking totals |
+| `<creator>_posts.html` | Self-contained report with search, filters, chart, heatmap and post cards |
+| `--csv FILE` | A spreadsheet-friendly subset with id, local time, weekday, type, title, likes, comments, access, tier, series, deltas and URL |
+
+<details>
+<summary><b>Example JSON for one post</b></summary>
+
+```json
+{
+  "id": "170000000",
+  "title": "Midnight Garden Devlog EP. 28: Lantern puzzle 🌱",
+  "type": "video_embed",
+  "published_at": "2026-11-21T21:01:00.000+00:00",
+  "published_local": "2026-11-21 16:01 EST",
+  "weekday": "Saturday",
+  "url": "https://www.patreon.com/posts/post-170000000",
+  "likes": 259,
+  "comments": 52,
+  "is_public": false,
+  "is_paid": false,
+  "min_tier_usd": 5.0,
+  "teaser": "A look at what we've been building this week, plus a few early clips for patrons.",
+  "thumbnail": "https://…",
+  "embed_provider": null,
+  "embed_url": null,
+  "series": "Midnight Garden Devlog",
+  "is_new": true,
+  "likes_delta": 0,
+  "comments_delta": 0
+}
+```
+
+</details>
+
+## 🔧 How it works
+
+The script finds the creator's campaign ID, either from the number you pass or by looking up the vanity name and falling back to reading the public creator page. It then pages through Patreon's public posts endpoint newest first, with a polite delay between requests and automatic retries when it is rate limited. Everything else, including series detection, change tracking and the charts, is computed locally from the metadata it collected.
+
+Terminal output follows a few conventions so it stays easy to script. Progress and warnings go to stderr, results go to stdout and files, colours switch off when output is piped or when `NO_COLOR` is set, and emoji are removed from terminal titles because they render at inconsistent widths and break the table alignment (the JSON and HTML keep the original titles).
+
+## 🩺 Troubleshooting
+
+<details>
+<summary><b>My shell printed <code>[1] 12345</code> and the wrong thing ran</b></summary>
+
+Post links often contain `&` characters in their tracking parameters, which most shells treat as "run in the background". Wrap the link in single quotes, for example `'https://www.patreon.com/studioaurora/posts/some-title-170000111?utm_source=copyLink&utm_medium=share'`.
+
+</details>
+
+<details>
+<summary><b>It couldn't find the campaign ID</b></summary>
+
+Open the creator's page in your browser, view the page source, search for `campaign_id`, and pass that number directly as the target.
+
+</details>
+
+<details>
+<summary><b>I get an HTTP 403 or 429 error</b></summary>
+
+Patreon may be rate limiting you or showing a bot check. Wait a few minutes, increase `--delay`, and lower `--max`.
+
+</details>
+
+<details>
+<summary><b>The table borders look misaligned</b></summary>
+
+Use a monospace font that includes box-drawing characters, and avoid `--emoji` because emoji widths vary between terminals.
+
+</details>
+
+<details>
+<summary><b>A post says "not found"</b></summary>
+
+The post may have been deleted, or it may not be publicly visible. Only public metadata is available.
+
+</details>
+
+## ⚠️ Disclaimer
+
+This is an unofficial tool that is not affiliated with or endorsed by Patreon. It relies on a public endpoint that Patreon can change or restrict at any time, so some fields may be missing or stop working. Please use it responsibly for personal purposes, respect Patreon's terms of service, and support the creators you follow.
