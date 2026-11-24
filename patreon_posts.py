@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 patreon_posts.py - Extract post metadata from a creator's public Patreon feed
-and present it as JSON, a terminal summary, and a modern self-contained HTML page.
+and show it as a terminal dashboard. JSON, HTML and CSV exports are opt-in.
 
 Only metadata that Patreon's public endpoint exposes is collected (titles, dates,
 type, like/comment counts, tier gating, teaser text, thumbnails, URLs).
@@ -12,15 +12,18 @@ Usage:
 
 Examples:
     ./patreon_posts.py https://www.patreon.com/somecreator
-    ./patreon_posts.py somecreator --max 200 --open
-    ./patreon_posts.py 1234567 --json posts.json --html posts.html
+    ./patreon_posts.py somecreator --max 200
+    ./patreon_posts.py somecreator --latest 25
     ./patreon_posts.py somecreator --search reaction --since 2026-11-01 --sort likes --top 20 --csv out.csv
+    ./patreon_posts.py somecreator --json posts.json          # opt-in JSON export
+    ./patreon_posts.py somecreator --html posts.html --open   # opt-in HTML report
 
 Single post details (from a post URL, or a bare ID with --post):
     ./patreon_posts.py https://www.patreon.com/posts/some-title-12345678
-    ./patreon_posts.py 12345678 --post --json post.json --open
+    ./patreon_posts.py 12345678 --post --json post.json
 
 More:
+    - Latest-N view: --latest 25 keeps only the 25 most recent posts
     - Series grouping (e.g. "ONE PIECE", "DRAGON BALL") with per-series averages
     - Change tracking between runs (new posts, likes/comments gained) via a local
       snapshot in ~/.local/share/patreon_posts/ (disable with --no-history)
@@ -690,7 +693,7 @@ def print_terminal(posts, name, rows=None, history=None):
         ]
         row("  ".join(cells))
     if rows and len(posts) > rows:
-        row(paint(f"… {len(posts) - rows} more (use --top to show more, or see the JSON/HTML)", "dim"))
+        row(paint(f"… {len(posts) - rows} more (use --top to show more rows)", "dim"))
     rule("╰", "─", "╯")
     print()
 
@@ -1136,10 +1139,12 @@ def run_posts(post_ids, args):
         print_post(post)
     if len(posts) > 1:
         print_terminal(posts, "Selected posts")
-    if args.json:
+    if args.json is not None:
         payload = posts[0] if len(posts) == 1 else posts
-        Path(args.json).write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        log(f"Saved JSON -> {args.json}")
+        default_name = f"post_{posts[0]['id']}.json" if len(posts) == 1 else "posts.json"
+        json_path = args.json or default_name
+        Path(json_path).write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        log(f"Saved JSON -> {json_path}")
     if args.open:
         for post in posts[:5]:
             if post.get("url"):
@@ -1158,6 +1163,9 @@ def filter_posts(posts, args):
         out = [p for p in out if q in (p.get("series") or "").lower()]
     if args.since:
         out = [p for p in out if (p["published_at"] or "")[:10] >= args.since]
+    if args.latest and args.latest > 0:
+        # keep only the N most recent posts; the chosen --sort then orders them
+        out = sorted(out, key=lambda p: p["published_at"] or "", reverse=True)[: args.latest]
     if args.sort == "likes":
         out = sorted(out, key=lambda p: p["likes"], reverse=True)
     elif args.sort == "comments":
@@ -1175,10 +1183,14 @@ def main():
                     help="Creator URL/vanity/campaign ID, or one or more post URLs for per-post details")
     ap.add_argument("--post", action="store_true", help="Treat bare numeric targets as post IDs")
     ap.add_argument("--max", type=int, default=100, help="Max posts to fetch (default 100)")
-    ap.add_argument("--json", metavar="FILE", help="JSON output path (default: <vanity>_posts.json)")
-    ap.add_argument("--html", metavar="FILE", help="HTML output path (default: <vanity>_posts.html)")
+    ap.add_argument("--latest", type=int, metavar="N",
+                    help="Only show the N most recent posts (applied after filters)")
+    ap.add_argument("--json", nargs="?", const="", metavar="FILE", default=None,
+                    help="Also write a JSON file (optional path, default <vanity>_posts.json)")
+    ap.add_argument("--html", nargs="?", const="", metavar="FILE", default=None,
+                    help="Also write the HTML report (optional path, default <vanity>_posts.html)")
     ap.add_argument("--delay", type=float, default=1.0, help="Seconds between requests (default 1.0)")
-    ap.add_argument("--open", action="store_true", help="Open the HTML page in your browser")
+    ap.add_argument("--open", action="store_true", help="Open the HTML report in your browser (implies --html)")
     ap.add_argument("--no-table", action="store_true", help="Skip terminal table")
     ap.add_argument("--search", metavar="TEXT", help="Only posts whose title/teaser contains TEXT")
     ap.add_argument("--type", metavar="TYPE", help="Only posts whose type contains TYPE (e.g. video, text, image)")
@@ -1225,7 +1237,12 @@ def main():
                 "Open the creator page, view source, search for 'campaign_id', and pass it directly."
             )
         log(f"Campaign ID: {campaign_id}")
-        posts, meta = fetch_all(campaign_id, args.max, args.delay)
+        fetch_limit = args.max
+        if (args.latest and args.latest > 0
+                and not (args.search or args.type or args.since or args.series)):
+            # no filters: --latest N only needs the N newest posts fetched
+            fetch_limit = min(fetch_limit, args.latest)
+        posts, meta = fetch_all(campaign_id, fetch_limit, args.delay)
     except urllib.error.HTTPError as e:
         sys.exit(f"error: HTTP {e.code} from Patreon ({e.reason}). "
                  "The endpoint may be rate-limited or behind a bot check.")
@@ -1252,28 +1269,35 @@ def main():
     name = camp.get("name") or user.get("full_name") or vanity or f"Campaign {campaign_id}"
     slug = re.sub(r"[^\w-]+", "_", vanity or campaign_id)
 
-    json_path = args.json or f"{slug}_posts.json"
-    html_path = args.html or f"{slug}_posts.html"
+    want_json = args.json is not None
+    want_html = args.html is not None or args.open
 
-    Path(json_path).write_text(
-        json.dumps(
-            {
-                "creator": name,
-                "campaign_id": campaign_id,
-                "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                "count": len(posts),
-                "history": history_brief(history),
-                "series_summary": series_summary(posts),
-                "posts": posts,
-            },
-            indent=2,
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
-    sub = f"{len(posts)} posts · fetched {datetime.now().strftime('%b %d, %Y')}"
-    write_html(posts, name, sub, html_path,
-               {"campaign_id": campaign_id, "history": history_brief(history)})
+    if want_json:
+        json_path = args.json or f"{slug}_posts.json"
+        Path(json_path).write_text(
+            json.dumps(
+                {
+                    "creator": name,
+                    "campaign_id": campaign_id,
+                    "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "count": len(posts),
+                    "history": history_brief(history),
+                    "series_summary": series_summary(posts),
+                    "posts": posts,
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        log(f"Saved JSON -> {json_path}")
+
+    if want_html:
+        html_path = args.html or f"{slug}_posts.html"
+        sub = f"{len(posts)} posts · fetched {datetime.now().strftime('%b %d, %Y')}"
+        write_html(posts, name, sub, html_path,
+                   {"campaign_id": campaign_id, "history": history_brief(history)})
+        log(f"Saved HTML -> {html_path}")
 
     if args.csv:
         fields = ["id", "published_local", "weekday", "type", "title", "likes", "comments",
@@ -1286,10 +1310,8 @@ def main():
 
     if not args.no_table:
         print_terminal(posts, name, rows=args.top, history=history)
-    log(f"Saved JSON -> {json_path}")
-    log(f"Saved HTML -> {html_path}")
 
-    if args.open:
+    if want_html and args.open:
         webbrowser.open(Path(html_path).resolve().as_uri())
 
 
