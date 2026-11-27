@@ -8,7 +8,9 @@ type, like/comment counts, tier gating, teaser text, thumbnails, URLs).
 Paywalled content is NOT fetched or bypassed.
 
 Usage:
-    ./patreon_posts.py <creator-url | vanity | campaign_id> [options]
+    ./patreon_posts.py                      interactive: find a creator, search their posts
+    ./patreon_posts.py <creator-url | vanity | campaign_id> [options]     dashboard
+    ./patreon_posts.py -i [creator name]    interactive, with the name filled in
 
 Examples:
     ./patreon_posts.py https://www.patreon.com/somecreator
@@ -22,6 +24,15 @@ Single post details (from a post URL, or a bare ID with --post):
     ./patreon_posts.py https://www.patreon.com/posts/some-title-12345678
     ./patreon_posts.py 12345678 --post --json post.json
 
+Creator list keys:
+    type a name    up/down move    Enter select    Ctrl-O open in browser
+    Esc clear, then quit
+
+Post search keys:
+    type to filter    up/down, PgUp/PgDn, Home/End move    Enter details
+    Ctrl-O open in browser    Tab change sort    Ctrl-W/Ctrl-U delete word/all
+    Esc clear search, then quit    Ctrl-C quit
+
 More:
     - Latest-N view: --latest 25 keeps only the 25 most recent posts
     - Series grouping (e.g. "ONE PIECE", "DRAGON BALL") with per-series averages
@@ -33,14 +44,19 @@ Dependency-free (stdlib only). Progress goes to stderr, results to stdout/files.
 """
 
 import argparse
+import codecs
 import csv
 import html
 import json
 import os
+import queue
 import re
+import select
 import shutil
+import signal
 import sys
 import textwrap
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -51,7 +67,13 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+try:
+    import termios  # POSIX only; without it the static dashboard is used
+except ImportError:
+    termios = None
+
 API_POSTS = "https://www.patreon.com/api/posts"
+API_SEARCH = "https://www.patreon.com/api/search"
 UA = (
     "Mozilla/5.0 (X11; Fedora; Linux x86_64; rv:128.0) "
     "Gecko/20100101 Firefox/128.0"
@@ -64,6 +86,7 @@ UA = (
 RGB = {
     "dim": (86, 95, 137),
     "text": (192, 202, 245),
+    "muted": (154, 165, 206),  # secondary text that stays readable on black
     "blue": (122, 162, 247),
     "cyan": (125, 207, 255),
     "green": (158, 206, 106),
@@ -263,6 +286,53 @@ def resolve_campaign_id(vanity):
         if m:
             return m.group(1)
     return None
+
+
+# --------------------------------------------------------------------------- #
+# Creator search
+# --------------------------------------------------------------------------- #
+
+def parse_creators(payload):
+    """Turn a search response into a list of creators, in Patreon's order."""
+    items = payload.get("data") or []
+    found, seen = [], set()
+    for item in items:
+        a = item.get("attributes") or {}
+        m = re.fullmatch(r"(?:campaign_)?(\d+)", str(item.get("id") or ""))
+        if not m or not str(item.get("type") or "").startswith("campaign") or m.group(1) in seen:
+            continue
+        seen.add(m.group(1))
+        url = str(a.get("url") or "")
+        vanity = a.get("vanity") or (parse_target(url)[1] if "patreon.com" in url else None)
+        if vanity == "user":
+            vanity = None
+        posts = a.get("post_count")
+        found.append({
+            "id": m.group(1),
+            "vanity": vanity,
+            "name": str(a.get("name") or a.get("creator_name") or a.get("full_name")
+                        or vanity or f"Campaign {m.group(1)}"),
+            "by": str(a.get("creator_name") or ""),
+            "about": str(a.get("creation_name") or a.get("summary") or ""),
+            "patrons": a.get("patron_count"),
+            "posts": a.get("total_posts") if posts is None else posts,
+            "nsfw": bool(a.get("is_nsfw")),
+            "url": url,
+        })
+    if items and not found:
+        raise ValueError("unrecognised search response")
+    return found
+
+
+def search_creators(query):
+    """Creators matching a name. One attempt only, so nothing is logged over the picker."""
+    q = urllib.parse.urlencode({"q": query, "json-api-version": "1.0"})
+    found = parse_creators(json.loads(http_get(f"{API_SEARCH}?{q}", retries=1)))
+    # an exact name goes first, so it can be accepted with a single Enter
+    squash = lambda s: re.sub(r"\W+", "", s or "").casefold()
+    want = squash(query)
+    found.sort(key=lambda c: want not in (squash(c["vanity"]), squash(c["name"])))
+    return found
 
 
 # --------------------------------------------------------------------------- #
@@ -1175,12 +1245,741 @@ def filter_posts(posts, args):
     return out
 
 
+# --------------------------------------------------------------------------- #
+# Interactive screens: creator list and post search (termios + ANSI, stdlib only)
+# --------------------------------------------------------------------------- #
+
+SORT_KEYS = {
+    "date": lambda p: p["published_at"] or "",
+    "likes": lambda p: p["likes"],
+    "comments": lambda p: p["comments"],
+    "gain": lambda p: p.get("likes_delta", 0),
+}
+SELECT_BG = "\033[48;2;40;52;87m"
+
+ESC_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|O[ -~]|[^\[O\x1b])")
+ESC_KEYS = {
+    "\x1b[A": "up", "\x1bOA": "up", "\x1b[B": "down", "\x1bOB": "down",
+    "\x1b[C": "right", "\x1bOC": "right", "\x1b[D": "left", "\x1bOD": "left",
+    "\x1b[5~": "pgup", "\x1b[6~": "pgdn", "\x1b[Z": "backtab",
+    "\x1b[H": "home", "\x1bOH": "home", "\x1b[1~": "home", "\x1b[7~": "home",
+    "\x1b[F": "end", "\x1bOF": "end", "\x1b[4~": "end", "\x1b[8~": "end",
+}
+CTRL_KEYS = {
+    "\r": "enter", "\n": "enter", "\t": "tab", "\x7f": "backspace", "\x08": "backspace",
+    "\x10": "up", "\x0e": "down", "\x15": "clear", "\x17": "delword", "\x0f": "open",
+}
+
+
+def parse_keys(buf):
+    """Split terminal input into key names / single characters.
+    Returns (keys, rest), where rest is a not-yet-complete escape sequence."""
+    keys, i = [], 0
+    while i < len(buf):
+        ch = buf[i]
+        if ch == "\x1b":
+            if buf[i + 1:i + 2] == "\x1b":
+                keys.append("esc")
+                i += 1
+                continue
+            m = ESC_RE.match(buf, i)
+            if not m:
+                return keys, buf[i:]
+            if m.group() in ESC_KEYS:
+                keys.append(ESC_KEYS[m.group()])
+            i = m.end()
+            continue
+        if ch in CTRL_KEYS:
+            keys.append(CTRL_KEYS[ch])
+        elif ch.isprintable():
+            keys.append(ch)
+        i += 1
+    return keys, ""
+
+
+def one_line(text):
+    """Drop control characters and collapse whitespace, so remote text can't move the cursor."""
+    keep = "‍" if KEEP_EMOJI else ""
+    return " ".join("".join(c if c.isprintable() or c in keep else " " for c in text).split())
+
+
+def wrap_cells(text, width):
+    """Word-wrap plain text by visible width (handles wide characters and long words)."""
+    lines, cur = [], ""
+    for word in text.split():
+        trial = f"{cur} {word}" if cur else word
+        if vlen(trial) <= width:
+            cur = trial
+            continue
+        if cur:
+            lines.append(cur)
+        cur = ""
+        for ch in word:
+            if cur and vlen(cur + ch) > width:
+                lines.append(cur)
+                cur = ""
+            cur += ch
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def highlight(text, rx, color="text", bold=False):
+    """Paint text, with search matches picked out."""
+    if not rx:
+        return paint(text, color, bold)
+    out, last = [], 0
+    for m in rx.finditer(text):
+        if m.start() > last:
+            out.append(paint(text[last:m.start()], color, bold))
+        out.append(paint(m.group(), "yellow", bold=True))
+        last = m.end()
+    if last < len(text):
+        out.append(paint(text[last:], color, bold))
+    return "".join(out)
+
+
+def access_label(p):
+    if p["is_public"]:
+        return "● public", "green"
+    return "◆ " + (f"${p['min_tier_usd']:g}+" if p["min_tier_usd"] else "patrons"), "orange"
+
+
+def open_in_browser(url):
+    """Open a post without letting the launcher draw over the screen. Returns a status message."""
+    if not url or not re.match(r"https?://", url):
+        return "This post has no web link."
+    if (sys.platform.startswith(("linux", "freebsd"))
+            and not any(os.environ.get(k) for k in ("DISPLAY", "WAYLAND_DISPLAY", "BROWSER"))):
+        # a text-mode browser would take over the terminal
+        return "No graphical display. Press Enter on the post to see its link."
+    sys.stdout.flush()
+    saved = os.dup(1), os.dup(2)
+    try:
+        with open(os.devnull, "wb") as null:
+            os.dup2(null.fileno(), 1)
+            os.dup2(null.fileno(), 2)
+            ok = webbrowser.open(url)
+    except (OSError, webbrowser.Error):
+        ok = False
+    finally:
+        for fd, old in zip((1, 2), saved):
+            os.dup2(old, fd)
+            os.close(old)
+    return "Opened in your browser." if ok else "Could not open a browser."
+
+
+def edit_query(query, key):
+    """The query after a text-editing key, or None if the key doesn't edit text."""
+    if len(key) == 1:
+        return query + key
+    if key == "backspace":
+        return query[:-1]
+    if key == "clear":
+        return ""
+    if key == "delword":
+        return re.sub(r"\S+\s*$", "", query)
+    return None
+
+
+def prompt_line(query, placeholder, status, width):
+    """The search box. Returns (line, 1-based cursor column)."""
+    space = width - 3 - vlen(status) - 2
+    typed = query
+    while vlen(typed) > space:  # long query: keep the end visible
+        typed = typed[1:]
+    field = (paint(typed, "text", bold=True) if query
+             else paint(clip(placeholder, space), "muted"))
+    line = " " + paint("❯ ", "blue", bold=True) + pad(field, space + 2) + paint(status, "cyan")
+    return line, 4 + vlen(typed)
+
+
+def list_row(line, width, selected):
+    """Add the selection marker (and background, when colour is on) to a table row."""
+    if not selected:
+        return "  " + line
+    line = paint("▌ ", "blue", bold=True) + line
+    if "\033[" in line:
+        line = SELECT_BG + pad(line, width).replace("\033[0m", "\033[0m" + SELECT_BG) + "\033[0m"
+    return line
+
+
+class CreatorPicker:
+    """Type a name, choose from the matching creators. Searches run in the background."""
+
+    DELAY = 0.4  # seconds of quiet after typing before a search is sent
+    MIN_CHARS = 2
+
+    def __init__(self, query=""):
+        self.query = query
+        self.results, self.shown_for = [], ""
+        self.cache, self.errors, self.running = {}, {}, set()
+        self.answers = queue.Queue()
+        self.index = self.offset = 0
+        self.page = 10
+        self.browsed = False  # moved through the list since the last edit
+        self.status = ""
+        self.result = None
+        self.due = time.monotonic() if len(self.term) >= self.MIN_CHARS else None
+
+    @property
+    def term(self):
+        return " ".join(self.query.split()).casefold()
+
+    @property
+    def selected(self):
+        return self.results[self.index] if self.results else None
+
+    # -- searching ---------------------------------------------------------- #
+
+    def _show(self, term):
+        self.results, self.shown_for = self.cache[term], term
+        self.index = self.offset = 0
+        self.browsed = False
+
+    def _search(self, term):
+        try:
+            self.answers.put((term, search_creators(term), None))
+        except urllib.error.HTTPError as e:
+            self.answers.put((term, None, f"Patreon refused the search (HTTP {e.code})."))
+        except ValueError:  # not JSON, or not in the expected shape
+            self.answers.put((term, None, "Search failed: unexpected reply from Patreon."))
+        except Exception as e:  # a worker thread must always report back
+            reason = getattr(e, "reason", e)
+            self.answers.put((term, None, f"Search failed: {reason}"))
+
+    def _start(self):
+        self.due = None
+        term = self.term
+        if len(term) < self.MIN_CHARS or term in self.running:
+            return
+        if term in self.cache:
+            self._show(term)
+            return
+        self.errors.pop(term, None)
+        self.running.add(term)
+        threading.Thread(target=self._search, args=(term,), daemon=True).start()
+
+    def tick(self):
+        """Collect finished searches and send due ones. True if the screen changed."""
+        changed = False
+        while not self.answers.empty():
+            term, found, error = self.answers.get()
+            self.running.discard(term)
+            if error:
+                self.errors[term] = error
+            else:
+                self.cache[term] = found
+                if term == self.term:
+                    self._show(term)
+            changed = True
+        if self.due is not None and time.monotonic() >= self.due:
+            self._start()
+            changed = True
+        return changed
+
+    def _edited(self):
+        term = self.term
+        self.due, self.browsed = None, False
+        if len(term) < self.MIN_CHARS:
+            self.results, self.shown_for = [], ""
+            self.index = self.offset = 0
+        elif term in self.cache:
+            self._show(term)
+        else:  # keep the old list on screen while the user is still typing
+            self.due = time.monotonic() + self.DELAY
+
+    @property
+    def exact_name(self):
+        """The query, if it could be a creator's exact vanity name."""
+        text = self.query.strip().lstrip("@")
+        return text if re.fullmatch(r"[\w.-]+", text) else None
+
+    # -- input -------------------------------------------------------------- #
+
+    def handle(self, key):
+        """Apply one key press. Returns False once finished; see self.result."""
+        self.status = ""
+        moves = {"up": -1, "down": 1, "pgup": -self.page, "pgdn": self.page,
+                 "home": -len(self.results), "end": len(self.results)}
+        if key == "esc":
+            if not self.query:
+                return False
+            self.query = ""
+            self._edited()
+        elif key in moves:
+            if self.results:
+                self.index = min(len(self.results) - 1, max(0, self.index + moves[key]))
+                self.browsed = True
+        elif key == "enter":
+            term = self.term
+            current = term == self.shown_for
+            if self.selected and (current or self.browsed):
+                self.result = self.selected
+                return False
+            if (current or term in self.errors) and self.exact_name:
+                # nothing listed: try what was typed as the exact name
+                self.result = {"id": self.exact_name if self.exact_name.isdigit() else None,
+                               "vanity": None if self.exact_name.isdigit() else self.exact_name,
+                               "name": self.exact_name}
+                return False
+            self._start()  # don't wait for the typing delay; also retries after an error
+        elif key == "open" and self.selected:
+            self.status = open_in_browser(self.selected["url"])
+        else:
+            new = edit_query(self.query, key)
+            if new is not None and new != self.query:
+                self.query = new
+                self._edited()
+        return True
+
+    # -- drawing ------------------------------------------------------------ #
+
+    def render(self, cols, rows):
+        width = cols - 1
+        if cols < 40 or rows < 10:
+            small = [clip("Terminal too small.", max(1, width)), clip("Esc quits.", max(1, width))]
+            return small[:rows], None
+        term = self.term
+        busy = len(term) >= self.MIN_CHARS and (self.due is not None or term in self.running)
+        error = None if busy else self.errors.get(term)
+        if busy:
+            count = "searching… "
+        elif term and term == self.shown_for:
+            count = f"{len(self.results)} match{'es' if len(self.results) != 1 else ''} "
+        else:
+            count = ""
+        rule = paint("─" * width, "dim")
+        box, column = prompt_line(self.query, "type a creator's name…", count, width)
+        lines = [" " + paint("◆ Find a creator", "blue", bold=True)
+                 + paint(clip("  ·  Patreon", width - 18), "muted"), rule, box, rule]
+        cursor = (3, column)
+
+        show_about = width >= 76
+        show_posts = width >= 56
+        wp, wn = 9, 6
+        free = width - 2 - (wp + 2) - ((wn + 2) if show_posts else 0) - 1
+        wname = max(16, free * 2 // 5) if show_about else free
+        wabout = free - wname - 2 if show_about else 0
+
+        def columns(name, about, patrons, posts):
+            cells = [name] + ([about] if show_about else []) + [patrons]
+            return "  ".join(cells + ([posts] if show_posts else []))
+
+        lines.append("  " + paint(columns(
+            pad("CREATOR", wname), pad("CREATING", wabout),
+            pad("PATRONS", wp, "right"), pad("POSTS", wn, "right")), "muted", bold=True))
+
+        preview = self._preview(width) if rows >= 18 else []
+        height = max(1, rows - len(lines) - len(preview) - 1)
+        self.page = height
+        if self.index < self.offset:
+            self.offset = self.index
+        elif self.index >= self.offset + height:
+            self.offset = self.index - height + 1
+        self.offset = max(0, min(self.offset, len(self.results) - height))
+
+        words = sorted(self.query.split(), key=len, reverse=True)
+        rx = re.compile("|".join(map(re.escape, words)), re.I) if words else None
+        number = lambda n: human(n) if isinstance(n, int) else "-"
+        table = []
+        for i, c in enumerate(self.results[self.offset:self.offset + height], self.offset):
+            badge = "18+ " if c["nsfw"] else ""
+            name = clip(one_line(clean_title(c["name"])), wname - len(badge))
+            table.append(list_row(columns(
+                pad((paint(badge, "orange", bold=True) if badge else "")
+                    + highlight(name, rx, bold=i == self.index), wname),
+                paint(pad(clip(one_line(clean_title(c["about"])), wabout), wabout), "muted")
+                if show_about else "",
+                paint(pad(number(c["patrons"]), wp, "right"), "green"),
+                paint(pad(number(c["posts"]), wn, "right"), "cyan"),
+            ), width, i == self.index))
+
+        note = []
+        if error:
+            note.append((error, "orange"))
+        elif not busy and term == self.shown_for and term and not self.results:
+            note.append((f"No creators found for “{self.query.strip()}”.", "orange"))
+        elif not self.results:
+            note.append(("Searching…" if busy else
+                         f"Type at least {self.MIN_CHARS} characters of a name.", "muted"))
+        if note and not busy and len(term) >= self.MIN_CHARS:
+            if self.exact_name:
+                note.append(("Press Enter to try it as the exact creator name.", "muted"))
+            elif error:
+                note.append(("Press Enter to retry, or start again with the creator's page URL.",
+                             "muted"))
+        if note:  # messages sit above whatever list is still showing
+            table = [""] + ["  " + paint(clip(t, width - 2), c) for t, c in note] + [""] + table
+        table = table[:height]
+        lines += table + [""] * (height - len(table)) + preview
+        text = "↑↓ move · enter select · ^O open · ^U clear · esc clear/quit"
+        if self.status:
+            lines.append(" " + paint(clip(self.status, width - 1), "green", bold=True))
+        else:
+            lines.append(" " + paint(clip(text, width - 1), "muted"))
+        return lines[:rows], cursor
+
+    def _preview(self, width):
+        """Five fixed lines describing the highlighted creator (the first is a divider)."""
+        c = self.selected
+        lines = [paint("─" * width, "dim")]
+        if c:
+            inner = width - 2
+            title = one_line(clean_title(c["name"]))
+            if c["by"] and c["by"] != c["name"]:
+                title += f"  ·  by {one_line(clean_title(c['by']))}"
+            lines.append(" " + paint(clip(title, inner), "blue", bold=True))
+            url = one_line(c["url"])
+            lines.append(" " + link(paint(clip(url, inner), "cyan"), url))
+            about = wrap_cells(one_line(clean_title(c["about"])), inner)
+            if len(about) > 2:
+                about = [about[0], clip(about[1] + " …", inner)]
+            lines += [" " + paint(w, "text") for w in about]
+        return lines + [""] * (5 - len(lines))
+
+
+class SearchView:
+    """State and drawing for the post search screen."""
+
+    def __init__(self, posts, name, history=None, sort="date"):
+        # newest first, so ties under the other sort orders stay in date order
+        self.posts = sorted(posts, key=SORT_KEYS["date"], reverse=True)
+        self.haystacks = [self._haystack(p) for p in self.posts]
+        self.name, self.history, self.sort = one_line(clean_title(name)), history, sort
+        self.sorts = ["date", "likes", "comments"]
+        if history or sort == "gain":
+            self.sorts.append("gain")
+        self.query, self.status = "", ""
+        self.index = self.offset = self.scroll = 0
+        self.page = 10
+        self.detail = False
+        self.refresh()
+
+    @staticmethod
+    def _haystack(p):
+        series = p.get("series") if p.get("series") != "Other" else ""
+        parts = (p["title"], clean_title(p["title"]), p["teaser"], series or "", type_label(p["type"]))
+        return "\n".join(" ".join(x.split()) for x in parts).casefold()
+
+    def refresh(self, keep=None):
+        """Re-run the search. Every word must match; `keep` stays selected if still listed."""
+        words = self.query.casefold().split()
+        found = [p for p, hay in zip(self.posts, self.haystacks) if all(w in hay for w in words)]
+        found.sort(key=SORT_KEYS[self.sort], reverse=True)
+        self.matches = found
+        self.index = next((i for i, p in enumerate(found) if p is keep), 0)
+        self.offset = 0
+        terms = sorted(self.query.split(), key=len, reverse=True)
+        self.rx = re.compile("|".join(map(re.escape, terms)), re.I) if terms else None
+
+    @property
+    def selected(self):
+        return self.matches[self.index] if self.matches else None
+
+    def tick(self):
+        return False  # nothing happens in the background
+
+    # -- input -------------------------------------------------------------- #
+
+    def handle(self, key):
+        """Apply one key press. Returns False when the user quits."""
+        self.status = ""
+        last = max(0, len(self.matches) - 1)
+        if self.detail:
+            steps = {"up": -1, "down": 1, "pgup": -self.page, "pgdn": self.page,
+                     "home": -10**9, "end": 10**9}
+            if key in ("esc", "backspace", "q"):
+                self.detail = False
+            elif key in ("enter", "open", "o"):
+                self.status = open_in_browser(self.selected.get("url"))
+            elif key in steps:
+                self.scroll = max(0, self.scroll + steps[key])  # upper bound applied when drawn
+            elif key in ("left", "right"):
+                self.index = min(last, max(0, self.index + (1 if key == "right" else -1)))
+                self.scroll = 0
+            return True
+
+        moves = {"up": -1, "down": 1, "pgup": -self.page, "pgdn": self.page,
+                 "home": -len(self.matches), "end": len(self.matches)}
+        before = self.query
+        if key == "esc":
+            if not self.query:
+                return False
+            self.query = ""
+        elif key in moves:
+            self.index = min(last, max(0, self.index + moves[key]))
+        elif key in ("tab", "backtab"):
+            step = 1 if key == "tab" else -1
+            self.sort = self.sorts[(self.sorts.index(self.sort) + step) % len(self.sorts)]
+            self.refresh(keep=self.selected)
+        elif key == "enter" and self.matches:
+            self.detail, self.scroll = True, 0
+        elif key == "open" and self.matches:
+            self.status = open_in_browser(self.selected.get("url"))
+        else:
+            new = edit_query(self.query, key)
+            if new is not None:
+                self.query = new
+        if self.query != before:
+            self.refresh()
+        return True
+
+    # -- drawing ------------------------------------------------------------ #
+
+    def render(self, cols, rows):
+        """Return (lines, cursor) for a cols x rows terminal; cursor is (row, col) or None."""
+        width = cols - 1  # leave the last column free so clearing to end of line is safe
+        if cols < 40 or rows < 10:
+            small = [clip("Terminal too small.", max(1, width)), clip("Esc quits.", max(1, width))]
+            return small[:rows], None
+        if self.detail:
+            return self._render_detail(width, rows), None
+        return self._render_list(width, rows)
+
+    def _footer(self, text, width):
+        if self.status:
+            return " " + paint(clip(self.status, width - 1), "green", bold=True)
+        return " " + paint(clip(text, width - 1), "muted")
+
+    def _render_list(self, width, rows):
+        rule = paint("─" * width, "dim")
+        name = clip(self.name, width - 4)
+        dates = sorted(p["published_at"][:10] for p in self.posts if p["published_at"])
+        info = f"  ·  {len(self.posts):,} posts loaded"
+        if dates:
+            info += f"  ·  {dates[0]} → {dates[-1]}"
+        room = width - 3 - vlen(name)
+        lines = [" " + paint("◆ " + name, "blue", bold=True)
+                 + (paint(clip(info, room), "muted") if room > 8 else "")]
+        if self.history:
+            h = self.history
+            text = (f"Since last run: +{len(h['new'])} new   ♥ {h['likes']:+,}   "
+                    f"✎ {h['comments']:+,}")
+            if h["removed"]:
+                text += f"   {len(h['removed'])} removed"
+            lines.append(" " + paint(clip(text, width - 1), "green"))
+
+        count = f"{len(self.matches):,}/{len(self.posts):,}  ·  sort: {self.sort} "
+        box, column = prompt_line(self.query, "type to search…", count, width)
+        cursor = (len(lines) + 2, column)  # 1-based; +2 because a rule goes above
+        lines += [rule, box, rule]
+
+        wd = 16 if width >= 96 else 10
+        wl = wc = 6
+        wa = 9
+        show_type, show_comments, show_access = width >= 64, width >= 52, width >= 76
+        wt = max(5, min(12, max(len(type_label(p["type"])) for p in self.posts)))
+        fixed = 2 + (wd + 2) + (wl + 2) + 1
+        fixed += (wt + 2 if show_type else 0) + (wc + 2 if show_comments else 0)
+        fixed += wa + 2 if show_access else 0
+        wtitle = width - fixed
+
+        def columns(date, ptype, title, likes, comments, access):
+            cells = [date] + ([ptype] if show_type else []) + [title, likes]
+            cells += ([comments] if show_comments else []) + ([access] if show_access else [])
+            return "  ".join(cells)
+
+        lines.append("  " + paint(columns(
+            pad("POSTED", wd), pad("TYPE", wt), pad("TITLE", wtitle),
+            pad("♥", wl, "right"), pad("✎", wc, "right"), pad("ACCESS", wa)), "muted", bold=True))
+
+        preview = self._preview(width) if rows >= 18 else []
+        height = max(1, rows - len(lines) - len(preview) - 1)
+        self.page = height
+        if self.index < self.offset:
+            self.offset = self.index
+        elif self.index >= self.offset + height:
+            self.offset = self.index - height + 1
+        self.offset = max(0, min(self.offset, len(self.matches) - height))
+
+        table = []
+        for i, p in enumerate(self.matches[self.offset:self.offset + height], self.offset):
+            when = fmt_datetime(p["published_at"])[:wd]
+            ptype = type_label(p["type"])
+            badge = "NEW " if p.get("is_new") else ""
+            title = clip(one_line(clean_title(p["title"])), wtitle - len(badge))
+            access, access_color = access_label(p)
+            line = columns(
+                paint(pad(when, wd), "cyan"),
+                paint(pad(clip(ptype, wt), wt), type_color(p["type"])),
+                pad((paint(badge, "green", bold=True) if badge else "")
+                    + highlight(title, self.rx, bold=i == self.index), wtitle),
+                paint(pad(human(p["likes"]), wl, "right"), "red"),
+                paint(pad(human(p["comments"]), wc, "right"), "yellow"),
+                paint(pad(clip(access, wa), wa), access_color),
+            )
+            table.append(list_row(line, width, i == self.index))
+        if not self.matches:
+            table = ["", "  " + paint(clip(f"No posts match “{self.query}”.", width - 2), "orange")]
+            table.append("  " + paint(clip(
+                "Only loaded posts are searched; restart with a larger --max to go further back.",
+                width - 2), "muted"))
+        table = table[:height]
+        lines += table + [""] * (height - len(table)) + preview
+        lines.append(self._footer(
+            "↑↓ move · enter details · ^O open · tab sort · ^U clear · esc clear/quit", width))
+        return lines[:rows], cursor
+
+    def _preview(self, width):
+        """Five fixed lines describing the selected post (the first is a divider)."""
+        p = self.selected
+        lines = [paint("─" * width, "dim")]
+        if p:
+            inner = width - 2
+            lines.append(" " + highlight(clip(one_line(clean_title(p["title"])), inner),
+                                         self.rx, "blue", bold=True))
+            series = p.get("series") if p.get("series") != "Other" else None
+            meta = [series, type_label(p["type"]), access_label(p)[0], rel_time(p["published_at"])]
+            if p.get("likes_delta", 0) > 0:
+                meta.append(f"+{p['likes_delta']} ♥ since last run")
+            lines.append(" " + paint(clip(one_line("  ·  ".join(x for x in meta if x)), inner), "muted"))
+            teaser = one_line(p["teaser"])
+            m = self.rx.search(teaser) if self.rx else None
+            if m and m.start() > inner:  # start the excerpt near the match
+                cut = teaser.rfind(" ", 0, m.start() - 30) + 1
+                teaser = "…" + teaser[cut:]
+            wrapped = wrap_cells(teaser, inner)
+            if len(wrapped) > 2:
+                wrapped = [wrapped[0], clip(wrapped[1] + " …", inner)]
+            lines += [" " + highlight(w, self.rx) for w in wrapped[:2]]
+        return lines + [""] * (5 - len(lines))
+
+    def _render_detail(self, width, rows):
+        p = self.selected
+        inner = width - 2
+        kw = 10
+        body = [paint(w, "blue", bold=True) for w in wrap_cells(one_line(clean_title(p["title"])), inner)]
+        body.append("")
+
+        def kv(key, value, color="text"):
+            for n, part in enumerate(wrap_cells(one_line(str(value or "")), inner - kw)):
+                body.append(paint(pad(key if n == 0 else "", kw), "muted") + paint(part, color))
+
+        def delta(count, change):
+            return f"{count:,}" + (f"  ({change:+,} since last run)" if change else "")
+
+        when = fmt_datetime(p["published_at"])
+        if p["published_at"]:
+            when = f"{p.get('weekday') or ''} {when}  ({rel_time(p['published_at'])})".strip()
+        access, access_color = access_label(p)
+        kv("Posted", when, "cyan")
+        kv("Type", type_label(p["type"]), type_color(p["type"]))
+        kv("Access", access, access_color)
+        kv("Series", p.get("series") if p.get("series") != "Other" else "")
+        kv("Likes", delta(p["likes"], p.get("likes_delta")), "red")
+        kv("Comments", delta(p["comments"], p.get("comments_delta")), "yellow")
+        kv("Embed", " · ".join(x for x in (p.get("embed_provider"), p.get("embed_url")) if x))
+        kv("Post ID", p["id"], "cyan")
+        if p["teaser"]:
+            body += ["", paint("Teaser", "blue", bold=True)]
+            for para in p["teaser"].splitlines():
+                body += [highlight(w, self.rx) for w in wrap_cells(one_line(para), inner)] or [""]
+        url = one_line(p.get("url") or "")
+        if url:
+            body += ["", paint("Link", "blue", bold=True)]
+            body += [link(paint(w, "cyan"), url) for w in wrap_cells(url, inner)]
+
+        rule = paint("─" * width, "dim")
+        head = f"post {self.index + 1} of {len(self.matches)}"
+        title = clip(self.name, max(8, inner - vlen(head) - 7))
+        lines = [" " + paint("◆ " + title, "blue", bold=True) + paint("  ·  " + head, "muted"), rule]
+        height = rows - 4
+        self.page = height
+        self.scroll = min(self.scroll, max(0, len(body) - height))
+        view = [" " + b for b in body[self.scroll:self.scroll + height]]
+        lines += view + [""] * (height - len(view)) + [rule]
+        lines.append(self._footer("esc back · enter open · ←→ prev/next · ↑↓ scroll", width))
+        return lines
+
+
+def can_interact():
+    return bool(termios and sys.stdin.isatty() and sys.stdout.isatty()
+                and os.environ.get("TERM") != "dumb")
+
+
+def run_interactive(view):
+    """Own the terminal (alternate screen, unbuffered keys) until the user quits."""
+    fd, out = sys.stdin.fileno(), sys.stdout.fileno()
+    saved = termios.tcgetattr(fd)
+    dirty = True
+
+    def emit(text):
+        data = text.encode(sys.stdout.encoding or "utf-8", "replace")
+        while data:
+            data = data[os.write(out, data):]
+
+    def enter():
+        mode = termios.tcgetattr(fd)
+        mode[0] &= ~termios.IXON
+        mode[3] &= ~(termios.ICANON | termios.ECHO | termios.IEXTEN)  # Ctrl-C still works
+        mode[6][termios.VMIN], mode[6][termios.VTIME] = 1, 0
+        termios.tcsetattr(fd, termios.TCSADRAIN, mode)
+        emit("\033[?1049h\033[?7l")
+
+    def leave():
+        emit("\033[?2026l\033[?7h\033[?25h\033[?1049l")
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+
+    def quit_on_signal(signum, _frame):
+        sys.exit(128 + signum)
+
+    def suspend(_signum, _frame):  # Ctrl-Z: hand the terminal back, restore on `fg`
+        nonlocal dirty
+        leave()
+        signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGTSTP)
+        signal.signal(signal.SIGTSTP, suspend)
+        enter()
+        dirty = True
+
+    handlers = {signal.SIGTERM: quit_on_signal, signal.SIGHUP: quit_on_signal,
+                signal.SIGTSTP: suspend}
+    previous = {s: signal.signal(s, h) for s, h in handlers.items()}
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    size, pending = None, ""
+    try:
+        enter()
+        while True:
+            dirty = view.tick() or dirty
+            now = os.get_terminal_size(out)
+            if not (now.columns and now.lines):  # some ptys report 0x0
+                now = os.terminal_size((80, 24))
+            if dirty or now != size:
+                size, dirty = now, False
+                lines, cursor = view.render(size.columns, size.lines)
+                lines += [""] * (size.lines - len(lines))
+                frame = "\033[?2026h\033[?25l\033[H" + "\r\n".join(x + "\033[K" for x in lines)
+                if cursor:
+                    frame += f"\033[{cursor[0]};{cursor[1]}H\033[?25h"
+                emit(frame + "\033[?2026l")
+            if select.select([fd], [], [], 0.05 if pending else 0.1)[0]:
+                data = os.read(fd, 4096)
+                if not data:
+                    return
+                keys, pending = parse_keys(pending + decoder.decode(data))
+            elif pending:  # nothing followed, so a lone ESC really was the Esc key
+                keys, pending = (["esc"] if pending == "\x1b" else []), ""
+            else:
+                continue
+            for key in keys:
+                if not view.handle(key):
+                    return
+                dirty = True
+    finally:
+        leave()
+        for s, h in previous.items():
+            signal.signal(s, h)
+
+
 def main():
     ap = argparse.ArgumentParser(
-        description="Extract post metadata from a public Patreon feed."
+        description="Extract post metadata from a public Patreon feed. Run it with no "
+                    "target for the interactive interface."
     )
-    ap.add_argument("target", nargs="+",
-                    help="Creator URL/vanity/campaign ID, or one or more post URLs for per-post details")
+    ap.add_argument("target", nargs="*",
+                    help="Creator URL/vanity/campaign ID, or one or more post URLs for per-post "
+                         "details. Leave it out to search for a creator interactively")
     ap.add_argument("--post", action="store_true", help="Treat bare numeric targets as post IDs")
     ap.add_argument("--max", type=int, default=100, help="Max posts to fetch (default 100)")
     ap.add_argument("--latest", type=int, metavar="N",
@@ -1191,7 +1990,10 @@ def main():
                     help="Also write the HTML report (optional path, default <vanity>_posts.html)")
     ap.add_argument("--delay", type=float, default=1.0, help="Seconds between requests (default 1.0)")
     ap.add_argument("--open", action="store_true", help="Open the HTML report in your browser (implies --html)")
-    ap.add_argument("--no-table", action="store_true", help="Skip terminal table")
+    view = ap.add_mutually_exclusive_group()
+    view.add_argument("-i", "--interactive", action="store_true",
+                      help="Use the interactive interface; the target can then be part of a name")
+    view.add_argument("--no-table", action="store_true", help="Skip terminal table")
     ap.add_argument("--search", metavar="TEXT", help="Only posts whose title/teaser contains TEXT")
     ap.add_argument("--type", metavar="TYPE", help="Only posts whose type contains TYPE (e.g. video, text, image)")
     ap.add_argument("--since", metavar="YYYY-MM-DD", help="Only posts published on/after this date")
@@ -1216,7 +2018,14 @@ def main():
             ap.error("can't mix post links with a creator/feed target")
         run_posts(post_ids, args)
         return
-    if len(args.target) > 1:
+    # No target (or -i) means the interactive interface. A target on its own behaves
+    # as it always has: straight to that creator's dashboard.
+    live = args.interactive or not args.target
+    if not args.target and not can_interact():
+        ap.error("a target is required when not running in an interactive terminal")
+    pick = (live and can_interact()
+            and not any(t.strip().isdigit() or "patreon.com" in t for t in args.target))
+    if not pick and len(args.target) > 1:
         ap.error("give one creator/feed target, or one or more post links")
     custom_rx = None
     if args.series_regex:
@@ -1225,7 +2034,17 @@ def main():
         except re.error as e:
             ap.error(f"bad --series-regex: {e}")
 
-    campaign_id, vanity = parse_target(args.target[0])
+    chosen_name = None
+    if pick:
+        picker = CreatorPicker(" ".join(args.target).strip())
+        run_interactive(picker)
+        if not picker.result:
+            return
+        campaign_id, vanity = picker.result["id"], picker.result["vanity"]
+        chosen_name = picker.result["name"]
+        log(f"Selected: {one_line(chosen_name)}")
+    else:
+        campaign_id, vanity = parse_target(args.target[0])
     try:
         if not campaign_id:
             if not vanity:
@@ -1266,7 +2085,7 @@ def main():
 
     camp = meta.get("campaign", {})
     user = meta.get("user", {})
-    name = camp.get("name") or user.get("full_name") or vanity or f"Campaign {campaign_id}"
+    name = camp.get("name") or user.get("full_name") or chosen_name or vanity or f"Campaign {campaign_id}"
     slug = re.sub(r"[^\w-]+", "_", vanity or campaign_id)
 
     want_json = args.json is not None
@@ -1308,11 +2127,17 @@ def main():
             w.writerows(posts)
         log(f"Saved CSV  -> {args.csv}")
 
-    if not args.no_table:
+    interactive = live and can_interact() and not args.no_table
+    if args.interactive and not can_interact():
+        log("warning: -i needs an interactive terminal; showing the dashboard instead.")
+    if not args.no_table and not interactive:
         print_terminal(posts, name, rows=args.top, history=history)
 
     if want_html and args.open:
         webbrowser.open(Path(html_path).resolve().as_uri())
+
+    if interactive:
+        run_interactive(SearchView(posts, name, history=history, sort=args.sort))
 
 
 if __name__ == "__main__":
