@@ -2,14 +2,14 @@
 
 # 🎨 Patreon Posts
 
-**Pull post metadata from any creator's public Patreon feed and explore it as a polished terminal dashboard, with opt-in HTML report, JSON, and CSV exports.**
+**Pull post metadata from any creator's public Patreon feed and explore it as a polished terminal dashboard or an interactive search, with opt-in HTML report, JSON, and CSV exports.**
 
 ![Python](https://img.shields.io/badge/python-3.9%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/dependencies-none-9ece6a?style=for-the-badge)
 ![Single file](https://img.shields.io/badge/single-file-7aa2f7?style=for-the-badge)
 ![Metadata only](https://img.shields.io/badge/metadata-only-bb9af7?style=for-the-badge)
 
-[Features](#-features) · [Quick start](#-quick-start) · [Screenshots](#-screenshots) · [Usage](#-usage) · [Options](#-options) · [Output files](#-output-files) · [Troubleshooting](#-troubleshooting)
+[Features](#-features) · [Quick start](#-quick-start) · [Interactive interface](#-interactive-interface) · [Screenshots](#-screenshots) · [Usage](#-usage) · [Options](#-options) · [Output files](#-output-files) · [Troubleshooting](#-troubleshooting)
 
 <br>
 
@@ -21,6 +21,7 @@
 
 ## ✨ Features
 
+- ⌨️ **Interactive interface** where you type part of a creator's name, pick them from a list, and filter their posts as you type.
 - 📊 **Terminal dashboard** with totals, a posts-per-day sparkline, a posting-pattern view by hour and weekday, the most-liked posts, and a full post table, all in a Tokyo Night colour scheme.
 - 🌐 **Modern HTML report** (opt-in with `--html`) that is a single self-contained file with search, filters, sorting, a posting-activity chart, an hour-by-weekday heatmap, and clickable series chips.
 - 🔎 **Single post lookup** that prints a detail panel for one post, or for several at once, including tags, attachments, teaser, embed info and edit time.
@@ -41,6 +42,12 @@ python3 patreon_posts.py <creator>
 
 The `<creator>` can be a vanity name such as `studioaurora`, a full creator URL, or a numeric campaign ID.
 
+Run it with no creator to open the [interactive interface](#-interactive-interface):
+
+```bash
+python3 patreon_posts.py
+```
+
 ```bash
 # Dashboard in the terminal only - no files are written by default
 python3 patreon_posts.py studioaurora
@@ -55,9 +62,83 @@ python3 patreon_posts.py https://www.patreon.com/studioaurora --max 250 --html -
 > [!NOTE]
 > By default the script writes nothing and only prints to the terminal; pass `--json`, `--html` or `--csv` to export files. It only reads metadata that Patreon exposes publicly, such as titles, dates, like and comment counts, tier gating and teaser text. It never fetches or bypasses paywalled content.
 
+## ⌨️ Interactive interface
+
+```bash
+# Find a creator, then search their posts
+python3 patreon_posts.py
+
+# The same, with the creator name already filled in
+python3 patreon_posts.py -i studio aurora
+
+# Go straight to the post search for a known creator
+python3 patreon_posts.py -i https://www.patreon.com/studioaurora
+```
+
+Commands that name a creator without `-i` work as before and print the dashboard.
+
+### Finding a creator
+
+Run the tool with no target, or with `-i` and a name, and a list of matching creators appears with what they make and, where Patreon provides them, patron and post counts. It updates shortly after you stop typing.
+
+| Key | Action |
+| --- | --- |
+| Any text | Search for that name (at least 2 characters) |
+| `↑` `↓` `PgUp` `PgDn` `Home` `End` | Move through the matches |
+| `Enter` | Open the highlighted creator's posts |
+| `Ctrl-O` | Open the creator's page in your browser |
+| `Backspace` `Ctrl-W` `Ctrl-U` | Delete a character, a word, everything |
+| `Esc` | Clear the name, or quit if it is empty |
+
+A creator whose name matches exactly is listed first. If nothing is found, or the search itself fails, a single-word name can still be tried as an exact creator name by pressing `Enter`.
+
+With `-i`, passing a creator URL or a campaign ID skips the list.
+
+### Searching posts
+
+Once a creator's posts are fetched, a full-screen search opens. Results update with every keystroke, and the selected post is previewed below the list.
+
+- Matching ignores case and looks at the title, teaser, series name and post type.
+- Several words narrow the results, and every word has to match, in any order. For example, `devlog rain` finds posts mentioning both.
+- Only the loaded posts are searched. The default is the newest 100, so raise `--max` to go further back.
+- Filters such as `--type`, `--since` or `--latest` narrow what gets loaded into the search.
+
+| Key | In the list | In the details view |
+| --- | --- | --- |
+| Any text | Filter posts | `q` goes back, `o` opens the post |
+| `↑` `↓` (or `Ctrl-P` `Ctrl-N`) | Move the selection | Scroll |
+| `PgUp` `PgDn` `Home` `End` | Jump through the list | Scroll faster |
+| `←` `→` | | Previous or next result |
+| `Enter` | Show details | Open in your browser |
+| `Ctrl-O` | Open in your browser | Open in your browser |
+| `Tab` / `Shift-Tab` | Cycle sort: date, likes, comments, gain | |
+| `Backspace` `Ctrl-W` `Ctrl-U` | Delete a character, a word, everything | `Backspace` goes back |
+| `Esc` | Clear the search, or quit if it is empty | Go back |
+| `Ctrl-C` | Quit | Quit |
+
+The `gain` sort appears once there is a previous run to compare against.
+
+The interactive interface needs a terminal and `termios`, so it is not available when piping, when `TERM=dumb`, or on native Windows. There, `-i` with an exact creator name prints the dashboard with a warning, and running with no target is an error.
+
 ## 📸 Screenshots
 
-The screenshots below use generated sample data for a fictional creator.
+The screenshots below use generated sample data for fictional creators.
+
+### Find a creator
+
+Run the script with no creator, or with `-i` and part of a name, then pick from the matches.
+
+<p align="center">
+  <img src="docs/screenshots/creator-search.png" alt="Creator search listing matches for a name, with what each creator makes, patron counts and post counts" width="860">
+</p>
+
+### Search their posts
+
+After you pick a creator, type to filter their posts. The selected post is previewed below the list.
+
+<p align="center">
+  <img src="docs/screenshots/interactive-search.png" alt="Live post search filtered to devlog posts, with matches highlighted and a preview of the selected post" width="860">
+</p>
 
 ### Single post details
 
@@ -135,7 +216,8 @@ The snapshot lives at `${XDG_DATA_HOME:-~/.local/share}/patreon_posts/<campaign_
 
 | Option | Description |
 | --- | --- |
-| `target` | A creator URL, vanity name or campaign ID, or one or more post URLs for per-post details |
+| `target` | A creator URL, vanity name or campaign ID, or one or more post URLs for per-post details. Leave it out to open the interactive interface |
+| `-i`, `--interactive` | Use the interactive interface; the target can then be part of a creator's name |
 | `--post` | Treat bare numeric targets as post IDs |
 | `--max N` | Maximum number of posts to fetch (default `100`) |
 | `--latest N` | Show only the N most recent posts (applied after filters) |
@@ -197,7 +279,7 @@ Nothing is written unless you ask for it: pass `--json`, `--html` or `--csv` to 
 
 ## 🔧 How it works
 
-The script finds the creator's campaign ID, either from the number you pass or by looking up the vanity name and falling back to reading the public creator page. It then pages through Patreon's public posts endpoint newest first, with a polite delay between requests and automatic retries when it is rate limited. Everything else, including series detection, change tracking and the charts, is computed locally from the metadata it collected.
+The script finds the creator's campaign ID from the creator you pick in the interactive list (using Patreon's public search endpoint), from the number you pass, or by looking up the vanity name and falling back to reading the public creator page. It then pages through Patreon's public posts endpoint newest first, with a polite delay between requests and automatic retries when it is rate limited. Everything else, including series detection, change tracking and the charts, is computed locally from the metadata it collected.
 
 Terminal output follows a few conventions so it stays easy to script. Progress and warnings go to stderr, results go to stdout and files, colours switch off when output is piped or when `NO_COLOR` is set, and emoji are removed from terminal titles because they render at inconsistent widths and break the table alignment (the JSON and HTML keep the original titles).
 
@@ -207,6 +289,13 @@ Terminal output follows a few conventions so it stays easy to script. Progress a
 <summary><b>My shell printed <code>[1] 12345</code> and the wrong thing ran</b></summary>
 
 Post links often contain `&` characters in their tracking parameters, which most shells treat as "run in the background". Wrap the link in single quotes, for example `'https://www.patreon.com/studioaurora/posts/some-title-170000111?utm_source=copyLink&utm_medium=share'`.
+
+</details>
+
+<details>
+<summary><b>The creator search fails or lists nothing</b></summary>
+
+Patreon may be rate limiting you, showing a bot check, or may have changed its search endpoint. Pass the creator's page URL on the command line instead, which skips the search.
 
 </details>
 
