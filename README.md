@@ -102,6 +102,7 @@ Once a creator's posts are fetched, a full-screen search opens. Results update w
 - Several words narrow the results, and every word has to match, in any order. For example, `devlog rain` finds posts mentioning both.
 - Only the loaded posts are searched. The default is the newest 100, so raise `--max` to go further back.
 - Filters such as `--type`, `--since` or `--latest` narrow what gets loaded into the search.
+- `--top N` lists only the first N results in the current sort order. All loaded posts are still searched, so `--sort likes --top 10` shows the 10 most-liked matches.
 
 | Key | In the list | In the details view |
 | --- | --- | --- |
@@ -228,7 +229,7 @@ The snapshot lives at `${XDG_DATA_HOME:-~/.local/share}/patreon_posts/<campaign_
 | `--series-regex REGEX` | Custom series rule where the first capture group is the series name |
 | `--since YYYY-MM-DD` | Only posts published on or after this date |
 | `--sort {date,likes,comments,gain}` | Sort order (default `date`, and `gain` means likes gained since the last run) |
-| `--top N` | Show only N rows in the terminal table |
+| `--top N` | Show only N rows in the terminal table or interactive list |
 | `--json [FILE]` | Also write a JSON file (optional path, default `<creator>_posts.json`) |
 | `--html [FILE]` | Also write the HTML report (optional path, default `<creator>_posts.html`) |
 | `--csv FILE` | Also write a CSV file |
