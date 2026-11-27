@@ -1386,7 +1386,7 @@ def prompt_line(query, placeholder, status, width):
     """The search box. Returns (line, 1-based cursor column)."""
     space = width - 3 - vlen(status) - 2
     typed = query
-    while vlen(typed) > space:  # long query: keep the end visible
+    while typed and vlen(typed) > space:  # long query: keep the end visible
         typed = typed[1:]
     field = (paint(typed, "text", bold=True) if query
              else paint(clip(placeholder, space), "muted"))
@@ -1642,7 +1642,8 @@ class CreatorPicker:
 class SearchView:
     """State and drawing for the post search screen."""
 
-    def __init__(self, posts, name, history=None, sort="date"):
+    def __init__(self, posts, name, history=None, sort="date", top=None):
+        self.top = top if top and top > 0 else None  # most results to list
         # newest first, so ties under the other sort orders stay in date order
         self.posts = sorted(posts, key=SORT_KEYS["date"], reverse=True)
         self.haystacks = [self._haystack(p) for p in self.posts]
@@ -1667,6 +1668,7 @@ class SearchView:
         words = self.query.casefold().split()
         found = [p for p, hay in zip(self.posts, self.haystacks) if all(w in hay for w in words)]
         found.sort(key=SORT_KEYS[self.sort], reverse=True)
+        found = found[:self.top]  # every post is searched; --top caps what is listed
         self.matches = found
         self.index = next((i for i, p in enumerate(found) if p is keep), 0)
         self.offset = 0
@@ -1760,7 +1762,10 @@ class SearchView:
                 text += f"   {len(h['removed'])} removed"
             lines.append(" " + paint(clip(text, width - 1), "green"))
 
-        count = f"{len(self.matches):,}/{len(self.posts):,}  ·  sort: {self.sort} "
+        count = f"{len(self.matches):,}/{len(self.posts):,}"
+        if self.top and width >= 60:
+            count += f"  ·  top {self.top:,}"
+        count += f"  ·  sort: {self.sort} "
         box, column = prompt_line(self.query, "type to search…", count, width)
         cursor = (len(lines) + 2, column)  # 1-based; +2 because a rule goes above
         lines += [rule, box, rule]
@@ -1998,7 +2003,7 @@ def main():
     ap.add_argument("--type", metavar="TYPE", help="Only posts whose type contains TYPE (e.g. video, text, image)")
     ap.add_argument("--since", metavar="YYYY-MM-DD", help="Only posts published on/after this date")
     ap.add_argument("--sort", choices=["date", "likes", "comments", "gain"], default="date", help="Sort order (default: date; 'gain' = likes gained since last run)")
-    ap.add_argument("--top", type=int, metavar="N", help="Show only N rows in the terminal table")
+    ap.add_argument("--top", type=int, metavar="N", help="Show only N rows in the terminal table or interactive list")
     ap.add_argument("--csv", metavar="FILE", help="Also write a CSV file")
     ap.add_argument("--series", metavar="NAME", help="Only posts in a series whose name contains NAME")
     ap.add_argument("--series-regex", metavar="REGEX",
@@ -2137,7 +2142,7 @@ def main():
         webbrowser.open(Path(html_path).resolve().as_uri())
 
     if interactive:
-        run_interactive(SearchView(posts, name, history=history, sort=args.sort))
+        run_interactive(SearchView(posts, name, history=history, sort=args.sort, top=args.top))
 
 
 if __name__ == "__main__":
