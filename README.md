@@ -21,7 +21,7 @@
 
 ## ✨ Features
 
-- ⌨️ **Interactive interface** where you type part of a creator's name, pick them from a list, and filter their posts as you type.
+- ⌨️ **Interactive interface** where you type part of a creator's name, pick them from a list, and filter their posts as you type, while older posts keep loading in the background.
 - 📊 **Terminal dashboard** with totals, a posts-per-day sparkline, a posting-pattern view by hour and weekday, the most-liked posts, and a full post table, all in a Tokyo Night colour scheme.
 - 🌐 **Modern HTML report** (opt-in with `--html`) that is a single self-contained file with search, filters, sorting, a posting-activity chart, an hour-by-weekday heatmap, and clickable series chips.
 - 🔎 **Single post lookup** that prints a detail panel for one post, or for several at once, including tags, attachments, teaser, embed info and edit time.
@@ -96,12 +96,16 @@ With `-i`, passing a creator URL or a campaign ID skips the list.
 
 ### Searching posts
 
-Once a creator's posts are fetched, a full-screen search opens. Results update with every keystroke, and the selected post is previewed below the list.
+A full-screen search opens as soon as the newest posts arrive. Results update with every keystroke, and the selected post is previewed below the list.
+
+Older posts keep loading in the background, one page at a time, until the whole public feed is in. The header shows the running count, and your search, sort order and selected post carry over as new posts arrive. While a post's details are open, the list updates when you go back.
+
+If loading fails partway, for example from rate limiting, the posts already loaded stay searchable and `Ctrl-R` resumes from where it stopped. With `--json`, `--html`, `--csv` or `--open`, everything is fetched before the search opens (100 posts unless you set `--max`).
 
 - Matching ignores case and looks at the title, teaser, series name and post type.
 - Several words narrow the results, and every word has to match, in any order. For example, `devlog rain` finds posts mentioning both.
-- Only the loaded posts are searched. The default is the newest 100, so raise `--max` to go further back.
-- Filters such as `--type`, `--since` or `--latest` narrow what gets loaded into the search.
+- Only loaded posts are searched. There is no limit by default; use `--max N` to stop after the newest N.
+- Filters such as `--type`, `--since` or `--latest` narrow what appears in the search. `--since` and `--latest` also stop the loading early once older posts can't match.
 - `--top N` lists only the first N results in the current sort order. All loaded posts are still searched, so `--sort likes --top 10` shows the 10 most-liked matches.
 
 | Key | In the list | In the details view |
@@ -115,6 +119,7 @@ Once a creator's posts are fetched, a full-screen search opens. Results update w
 | `Tab` / `Shift-Tab` | Cycle sort: date, likes, comments, gain | |
 | `Backspace` `Ctrl-W` `Ctrl-U` | Delete a character, a word, everything | `Backspace` goes back |
 | `Esc` | Clear the search, or quit if it is empty | Go back |
+| `Ctrl-R` | Retry if loading failed | Retry if loading failed |
 | `Ctrl-C` | Quit | Quit |
 
 The `gain` sort appears once there is a previous run to compare against.
@@ -211,7 +216,7 @@ python3 patreon_posts.py studioaurora --series-regex '^(.*?) - Part \d+'
 
 Each run saves a small snapshot of like and comment counts, and the next run compares against it to show new posts, likes and comments gained on existing posts, and posts that disappeared. New posts also get a **NEW** badge in the HTML report, and `--sort gain` ranks posts by likes gained.
 
-The snapshot lives at `${XDG_DATA_HOME:-~/.local/share}/patreon_posts/<campaign_id>.json`, so delete that file to reset the history or pass `--no-history` to skip it for a single run. The first run for a creator only saves the snapshot, so changes appear from the second run onward.
+The snapshot lives at `${XDG_DATA_HOME:-~/.local/share}/patreon_posts/<campaign_id>.json`, so delete that file to reset the history or pass `--no-history` to skip it for a single run. The first run for a creator only saves the snapshot, so changes appear from the second run onward. In the interactive search the snapshot is saved when you quit and covers the posts loaded by then. Posts older than anything seen before are not counted as new.
 
 ## ⚙️ Options
 
@@ -220,7 +225,7 @@ The snapshot lives at `${XDG_DATA_HOME:-~/.local/share}/patreon_posts/<campaign_
 | `target` | A creator URL, vanity name or campaign ID, or one or more post URLs for per-post details. Leave it out to open the interactive interface |
 | `-i`, `--interactive` | Use the interactive interface; the target can then be part of a creator's name |
 | `--post` | Treat bare numeric targets as post IDs |
-| `--max N` | Maximum number of posts to fetch (default `100`) |
+| `--max N` | Maximum number of posts to fetch, `0` for all (default: all in the interactive search, otherwise `100`) |
 | `--latest N` | Show only the N most recent posts (applied after filters) |
 | `--delay SECONDS` | Pause between requests (default `1.0`) |
 | `--search TEXT` | Only posts whose title or teaser contains the text |
@@ -280,7 +285,7 @@ Nothing is written unless you ask for it: pass `--json`, `--html` or `--csv` to 
 
 ## 🔧 How it works
 
-The script finds the creator's campaign ID from the creator you pick in the interactive list (using Patreon's public search endpoint), from the number you pass, or by looking up the vanity name and falling back to reading the public creator page. It then pages through Patreon's public posts endpoint newest first, with a polite delay between requests and automatic retries when it is rate limited. Everything else, including series detection, change tracking and the charts, is computed locally from the metadata it collected.
+The script finds the creator's campaign ID from the creator you pick in the interactive list (using Patreon's public search endpoint), from the number you pass, or by looking up the vanity name and falling back to reading the public creator page. It then pages through Patreon's public posts endpoint newest first, with a polite delay between requests and automatic retries when it is rate limited. The interactive search does this on a background thread after the first page. Everything else, including series detection, change tracking and the charts, is computed locally from the metadata it collected.
 
 Terminal output follows a few conventions so it stays easy to script. Progress and warnings go to stderr, results go to stdout and files, colours switch off when output is piped or when `NO_COLOR` is set, and emoji are removed from terminal titles because they render at inconsistent widths and break the table alignment (the JSON and HTML keep the original titles).
 
@@ -310,7 +315,7 @@ Open the creator's page in your browser, view the page source, search for `campa
 <details>
 <summary><b>I get an HTTP 403 or 429 error</b></summary>
 
-Patreon may be rate limiting you or showing a bot check. Wait a few minutes, increase `--delay`, and lower `--max`.
+Patreon may be rate limiting you or showing a bot check. Wait a few minutes, increase `--delay`, and lower `--max`. In the interactive search, press `Ctrl-R` to resume loading.
 
 </details>
 
