@@ -32,6 +32,11 @@ Post search keys:
     type to filter    up/down, PgUp/PgDn, Home/End move    Enter details
     Ctrl-O open in browser    Tab change sort    Ctrl-W/Ctrl-U delete word/all
     Esc clear search, then quit    Ctrl-C quit
+    Ctrl-R retry if loading older posts failed
+
+The post search opens as soon as the first page arrives and keeps loading older
+posts in the background, with no limit unless you pass --max. The dashboard and
+exports fetch up to 100 posts first (--max N to change, --max 0 for all).
 
 More:
     - Latest-N view: --latest 25 keeps only the 25 most recent posts
@@ -46,6 +51,7 @@ Dependency-free (stdlib only). Progress goes to stderr, results to stdout/files.
 import argparse
 import codecs
 import csv
+import functools
 import html
 import json
 import os
@@ -210,7 +216,7 @@ def progress(done, total, label="Fetching posts"):
     print(f"\r  {paint(label, 'text', err=True)} {bar} {paint(f'{done}/{total}', 'cyan', err=True)}\033[K", end=end, file=sys.stderr, flush=True)
 
 
-def http_get(url, retries=3):
+def http_get(url, retries=3, notify=log):
     req = urllib.request.Request(
         url,
         headers={
@@ -226,7 +232,7 @@ def http_get(url, retries=3):
         except urllib.error.HTTPError as e:
             if e.code in (429, 503) and attempt < retries:
                 wait = 2 ** attempt
-                log(f"  HTTP {e.code}, retrying in {wait}s...")
+                notify(f"  HTTP {e.code}, retrying in {wait}s...")
                 time.sleep(wait)
                 continue
             raise
@@ -398,29 +404,95 @@ def normalize(item):
     }
 
 
-def fetch_all(campaign_id, limit, delay):
-    posts, cursor, meta = [], None, {}
-    while len(posts) < limit:
-        payload = json.loads(http_get(build_url(campaign_id, cursor)))
+class PostFeed:
+    """A creator's posts, newest first, fetched one page at a time."""
+
+    def __init__(self, campaign_id, limit=None, delay=1.0, enough=None):
+        self.campaign_id, self.limit, self.delay = campaign_id, limit, delay
+        self.enough = enough  # optional test: do the posts so far already cover the filters?
+        self.posts, self.meta = [], {}
+        self.cursor, self.ids, self.cursors = None, set(), set()
+        self.done = False
+        self.exhausted = False  # reached the creator's oldest post
+
+    def next_page(self, **http):
+        """Fetch one page and return the posts it added. On error nothing changes,
+        so calling again retries the same page."""
+        payload = json.loads(http_get(build_url(self.campaign_id, self.cursor), **http))
         for inc in payload.get("included", []):
-            if inc.get("type") == "campaign" and "campaign" not in meta:
-                meta["campaign"] = inc.get("attributes", {})
-            if inc.get("type") == "user" and "user" not in meta:
-                meta["user"] = inc.get("attributes", {})
-        batch = payload.get("data", [])
-        if not batch:
-            break
-        posts.extend(normalize(p) for p in batch)
-        progress(min(len(posts), limit), limit)
-        cursor = (
-            payload.get("meta", {}).get("pagination", {}).get("cursors", {}).get("next")
-        )
-        if not cursor:
-            break
-        time.sleep(delay)
-    if posts and len(posts) < limit and sys.stderr.isatty():
+            if inc.get("type") in ("campaign", "user"):
+                self.meta.setdefault(inc["type"], inc.get("attributes", {}))
+        data = payload.get("data", [])
+        added = []
+        for post in map(normalize, data):
+            if post["id"] not in self.ids:  # pages can overlap if the feed changes
+                self.ids.add(post["id"])
+                added.append(post)
+        if self.limit:
+            added = added[: self.limit - len(self.posts)]
+        self.posts += added
+        cursor = payload.get("meta", {}).get("pagination", {}).get("cursors", {}).get("next")
+        self.exhausted = not data or not cursor or cursor in self.cursors
+        self.cursors.add(cursor)
+        self.cursor = cursor
+        self.done = bool(self.exhausted
+                         or (self.limit and len(self.posts) >= self.limit)
+                         or (self.enough and self.enough(self.posts)))
+        return added
+
+
+def fetch_all(feed):
+    """Fetch the whole feed (up to its limit) before returning, with progress."""
+    while not feed.done:
+        feed.next_page()
+        if feed.limit:
+            progress(len(feed.posts), feed.limit)
+        elif sys.stderr.isatty():
+            print(f"\r  Fetching posts: {len(feed.posts):,}\033[K", end="", file=sys.stderr, flush=True)
+        else:
+            print(f"  Fetching posts: {len(feed.posts)}", file=sys.stderr)
+        if not feed.done:
+            time.sleep(feed.delay)
+    if feed.posts and (not feed.limit or len(feed.posts) < feed.limit) and sys.stderr.isatty():
         print(file=sys.stderr)
-    return posts[:limit], meta
+    return feed.posts
+
+
+class BackgroundLoader:
+    """Fetches the rest of a feed on a worker thread. Results arrive on `events`
+    as ("posts", list), ("retrying", text), ("error", text) or ("done", exhausted)."""
+
+    def __init__(self, feed):
+        self.feed = feed
+        self.events = queue.Queue()
+        self.stopped = threading.Event()
+        self.thread = None
+
+    def start(self):
+        """Start loading, or resume after an error."""
+        if self.feed.done or (self.thread and self.thread.is_alive()):
+            return
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stopped.set()
+
+    def _run(self):
+        # nothing here may print: the search screen owns the terminal
+        notify = lambda text: self.events.put(("retrying", text.strip()))
+        try:
+            while not self.feed.done and not self.stopped.wait(self.feed.delay):
+                added = self.feed.next_page(retries=4, notify=notify)
+                self.events.put(("posts", added))
+            if self.feed.done:
+                self.events.put(("done", self.feed.exhausted))
+        except urllib.error.HTTPError as e:
+            self.events.put(("error", f"HTTP {e.code} from Patreon"))
+        except ValueError:
+            self.events.put(("error", "unexpected reply from Patreon"))
+        except Exception as e:  # a worker thread must always report back
+            self.events.put(("error", f"network problem: {getattr(e, 'reason', e)}"))
 
 
 # --------------------------------------------------------------------------- #
@@ -524,6 +596,7 @@ SERIES_RULES = [
 ]
 
 
+@functools.lru_cache(maxsize=None)  # re-run on every loaded page
 def series_name(title, custom=None):
     """Guess the show/series a post belongs to from its title (None if no match)."""
     t = re.sub(r"\s{2,}", " ", strip_emoji(title)).strip()
@@ -584,8 +657,9 @@ def load_snapshot(path):
         return None
 
 
-def diff_history(prev, posts):
-    """Compare against the previous snapshot; annotates posts with deltas."""
+def diff_history(prev, posts, partial=False):
+    """Compare against the previous snapshot; annotates posts with deltas.
+    `partial` means older pages are still to come."""
     if not prev or not isinstance(prev.get("posts"), dict):
         return None
     old = prev["posts"]
@@ -593,11 +667,16 @@ def diff_history(prev, posts):
     dates = [p["published_at"] for p in posts if p["published_at"]]
     cutoff = min(dates) if dates else ""
     d = {"since": prev.get("fetched_at"), "new": [], "removed": [], "likes": 0, "comments": 0}
+    # oldest post seen before: anything unseen and older is only newly loaded, not new
+    floor = min((o["published_at"] for o in old.values() if o.get("published_at")), default="")
     for p in posts:
         o = old.get(p["id"])
         if o is None:
-            p["is_new"], p["likes_delta"], p["comments_delta"] = True, 0, 0
-            d["new"].append(p["id"])
+            date = p["published_at"] or ""
+            is_new = not (floor and date and date <= floor)
+            p["is_new"], p["likes_delta"], p["comments_delta"] = is_new, 0, 0
+            if is_new:
+                d["new"].append(p["id"])
             continue
         dl, dc = p["likes"] - o.get("likes", 0), p["comments"] - o.get("comments", 0)
         p["is_new"], p["likes_delta"], p["comments_delta"] = False, dl, dc
@@ -605,7 +684,9 @@ def diff_history(prev, posts):
         d["comments"] += dc
     for pid, o in old.items():
         # only call a post "removed" if it falls inside the window we just fetched
-        if pid not in cur_ids and (o.get("published_at") or "") >= cutoff:
+        date = o.get("published_at") or ""
+        # mid-load, a post sharing the oldest timestamp may be on the next page
+        if pid not in cur_ids and (date > cutoff if partial else date >= cutoff):
             d["removed"].append({"id": pid, "title": o.get("title")})
     return d
 
@@ -1268,6 +1349,7 @@ ESC_KEYS = {
 CTRL_KEYS = {
     "\r": "enter", "\n": "enter", "\t": "tab", "\x7f": "backspace", "\x08": "backspace",
     "\x10": "up", "\x0e": "down", "\x15": "clear", "\x17": "delword", "\x0f": "open",
+    "\x12": "retry",
 }
 
 
@@ -1642,11 +1724,21 @@ class CreatorPicker:
 class SearchView:
     """State and drawing for the post search screen."""
 
-    def __init__(self, posts, name, history=None, sort="date", top=None):
+    def __init__(self, posts, name, history=None, sort="date", top=None,
+                 loader=None, process=None):
+        """With a `loader`, more posts arrive while the screen is open. `process` turns
+        everything loaded so far into (posts to search, history)."""
         self.top = top if top and top > 0 else None  # most results to list
-        # newest first, so ties under the other sort orders stay in date order
-        self.posts = sorted(posts, key=SORT_KEYS["date"], reverse=True)
-        self.haystacks = [self._haystack(p) for p in self.posts]
+        self.loader, self.process = loader, process
+        self.all_posts = list(loader.feed.posts) if loader else []  # before the filters
+        self.loading = bool(loader and not loader.feed.done)
+        self.exhausted = bool(loader and loader.feed.exhausted)
+        self.load_error = self.load_note = ""
+        self.stale = False  # posts have arrived that are not on screen yet
+        self.cache = {}  # post id -> (series, searchable text)
+        self.matches = []
+        self.browsed = False  # picked a place in the list since the last search edit
+        self._set_posts(posts)
         self.name, self.history, self.sort = one_line(clean_title(name)), history, sort
         self.sorts = ["date", "likes", "comments"]
         if history or sort == "gain":
@@ -1656,6 +1748,19 @@ class SearchView:
         self.page = 10
         self.detail = False
         self.refresh()
+        if loader:
+            loader.start()
+
+    def _set_posts(self, posts):
+        # newest first, so ties under the other sort orders stay in date order
+        self.posts = sorted(posts, key=SORT_KEYS["date"], reverse=True)
+        self.haystacks = []
+        for p in self.posts:
+            series, text = self.cache.get(p["id"], (None, None))
+            if text is None or series != p.get("series"):
+                text = self._haystack(p)
+                self.cache[p["id"]] = p.get("series"), text
+            self.haystacks.append(text)
 
     @staticmethod
     def _haystack(p):
@@ -1679,8 +1784,39 @@ class SearchView:
     def selected(self):
         return self.matches[self.index] if self.matches else None
 
+    def collect(self):
+        """Take in whatever the loader has sent. True if anything arrived."""
+        changed = False
+        while self.loader and not self.loader.events.empty():
+            kind, value = self.loader.events.get()
+            changed = True
+            if kind == "posts":
+                self.all_posts += value
+                self.stale = self.stale or bool(value)
+                self.load_note = ""
+            elif kind == "retrying":
+                self.load_note = value
+            elif kind == "error":
+                self.loading, self.load_error, self.load_note = False, value, ""
+            else:  # done
+                self.loading, self.exhausted, self.load_note = False, value, ""
+                self.stale = True
+        return changed
+
     def tick(self):
-        return False  # nothing happens in the background
+        """Show newly loaded posts. True if the screen changed."""
+        changed = self.collect()
+        # the list is left alone while a post is open, so it can't change underneath
+        if self.stale and not self.detail:
+            keep, row = self.selected, self.index - self.offset
+            posts, self.history = self.process(self.all_posts, partial=not self.exhausted)
+            self._set_posts(posts)
+            self.refresh(keep=keep if self.browsed else None)
+            if self.browsed:  # hold the selected row where it was on screen
+                self.offset = max(0, self.index - row)
+            self.stale = False
+            changed = True
+        return changed
 
     # -- input -------------------------------------------------------------- #
 
@@ -1688,6 +1824,11 @@ class SearchView:
         """Apply one key press. Returns False when the user quits."""
         self.status = ""
         last = max(0, len(self.matches) - 1)
+        if key == "retry":
+            if self.load_error:
+                self.load_error, self.loading = "", True
+                self.loader.start()
+            return True
         if self.detail:
             steps = {"up": -1, "down": 1, "pgup": -self.page, "pgdn": self.page,
                      "home": -10**9, "end": 10**9}
@@ -1711,12 +1852,13 @@ class SearchView:
             self.query = ""
         elif key in moves:
             self.index = min(last, max(0, self.index + moves[key]))
+            self.browsed = self.index > 0
         elif key in ("tab", "backtab"):
             step = 1 if key == "tab" else -1
             self.sort = self.sorts[(self.sorts.index(self.sort) + step) % len(self.sorts)]
             self.refresh(keep=self.selected)
         elif key == "enter" and self.matches:
-            self.detail, self.scroll = True, 0
+            self.detail, self.scroll, self.browsed = True, 0, True
         elif key == "open" and self.matches:
             self.status = open_in_browser(self.selected.get("url"))
         else:
@@ -1724,6 +1866,7 @@ class SearchView:
             if new is not None:
                 self.query = new
         if self.query != before:
+            self.browsed = False
             self.refresh()
         return True
 
@@ -1749,6 +1892,10 @@ class SearchView:
         name = clip(self.name, width - 4)
         dates = sorted(p["published_at"][:10] for p in self.posts if p["published_at"])
         info = f"  ·  {len(self.posts):,} posts loaded"
+        if self.loading:
+            info += "  ·  loading older…"
+        elif self.loader and not self.load_error:
+            info += "  ·  complete" if self.exhausted else "  ·  stopped at your limit"
         if dates:
             info += f"  ·  {dates[0]} → {dates[-1]}"
         room = width - 3 - vlen(name)
@@ -1761,6 +1908,11 @@ class SearchView:
             if h["removed"]:
                 text += f"   {len(h['removed'])} removed"
             lines.append(" " + paint(clip(text, width - 1), "green"))
+        if self.load_error:
+            text = f"^R retry  ·  loading stopped: {one_line(self.load_error)}"
+            lines.append(" " + paint(clip(text, width - 1), "orange", bold=True))
+        elif self.load_note:
+            lines.append(" " + paint(clip(one_line(self.load_note), width - 1), "orange"))
 
         count = f"{len(self.matches):,}/{len(self.posts):,}"
         if self.top and width >= 60:
@@ -1774,7 +1926,7 @@ class SearchView:
         wl = wc = 6
         wa = 9
         show_type, show_comments, show_access = width >= 64, width >= 52, width >= 76
-        wt = max(5, min(12, max(len(type_label(p["type"])) for p in self.posts)))
+        wt = max(5, min(12, max((len(type_label(p["type"])) for p in self.posts), default=5)))
         fixed = 2 + (wd + 2) + (wl + 2) + 1
         fixed += (wt + 2 if show_type else 0) + (wc + 2 if show_comments else 0)
         fixed += wa + 2 if show_access else 0
@@ -1816,10 +1968,20 @@ class SearchView:
             )
             table.append(list_row(line, width, i == self.index))
         if not self.matches:
-            table = ["", "  " + paint(clip(f"No posts match “{self.query}”.", width - 2), "orange")]
-            table.append("  " + paint(clip(
-                "Only loaded posts are searched; restart with a larger --max to go further back.",
-                width - 2), "muted"))
+            what = f"“{self.query}”" if self.query else "your filters"
+            yet = " yet" if self.loading else ""
+            table = ["", "  " + paint(clip(f"No posts match {what}{yet}.", width - 2), "orange")]
+            if self.loading:
+                hint = "Still loading older posts; matches will appear as they arrive."
+            elif self.load_error:
+                hint = "Only loaded posts are searched; press Ctrl-R to load the rest."
+            elif self.exhausted:
+                hint = "All of this creator's public posts were searched."
+            elif self.loader:
+                hint = "Only loaded posts are searched; raise or drop --max, --latest or --since."
+            else:
+                hint = "Only loaded posts are searched; restart with --max 0 to load them all."
+            table.append("  " + paint(clip(hint, width - 2), "muted"))
         table = table[:height]
         lines += table + [""] * (height - len(table)) + preview
         lines.append(self._footer(
@@ -1986,7 +2148,9 @@ def main():
                     help="Creator URL/vanity/campaign ID, or one or more post URLs for per-post "
                          "details. Leave it out to search for a creator interactively")
     ap.add_argument("--post", action="store_true", help="Treat bare numeric targets as post IDs")
-    ap.add_argument("--max", type=int, default=100, help="Max posts to fetch (default 100)")
+    ap.add_argument("--max", type=int, metavar="N",
+                    help="Max posts to fetch, 0 for all (default: all in the interactive "
+                         "search, otherwise 100)")
     ap.add_argument("--latest", type=int, metavar="N",
                     help="Only show the N most recent posts (applied after filters)")
     ap.add_argument("--json", nargs="?", const="", metavar="FILE", default=None,
@@ -2032,6 +2196,8 @@ def main():
             and not any(t.strip().isdigit() or "patreon.com" in t for t in args.target))
     if not pick and len(args.target) > 1:
         ap.error("give one creator/feed target, or one or more post links")
+    if args.max is not None and args.max < 0:
+        ap.error("--max can't be negative")
     custom_rx = None
     if args.series_regex:
         try:
@@ -2061,40 +2227,78 @@ def main():
                 "Open the creator page, view source, search for 'campaign_id', and pass it directly."
             )
         log(f"Campaign ID: {campaign_id}")
-        fetch_limit = args.max
-        if (args.latest and args.latest > 0
-                and not (args.search or args.type or args.since or args.series)):
+        want_json = args.json is not None
+        want_html = args.html is not None or args.open
+        interactive = live and can_interact() and not args.no_table
+        # exports are written from a finished fetch, so only a pure search loads as it goes
+        streaming = interactive and not (want_json or want_html or args.csv)
+        if args.max is None:
+            fetch_limit = None if streaming else 100
+        else:
+            fetch_limit = args.max or None
+        filtered = args.search or args.type or args.since or args.series
+        if args.latest and args.latest > 0 and not filtered:
             # no filters: --latest N only needs the N newest posts fetched
-            fetch_limit = min(fetch_limit, args.latest)
-        posts, meta = fetch_all(campaign_id, fetch_limit, args.delay)
+            fetch_limit = min(fetch_limit or args.latest, args.latest)
+
+        def enough(loaded):
+            """With no limit, stop once older pages can't change the filtered result."""
+            if args.since and (loaded[-1]["published_at"] or "9")[:10] < args.since:
+                return True
+            return bool(args.latest and args.latest > 0 and not args.series
+                        and len(filter_posts(loaded, args)) >= args.latest)
+
+        feed = PostFeed(campaign_id, fetch_limit, args.delay,
+                        enough=None if fetch_limit else enough)
+        if streaming:
+            log("Fetching the newest posts...")
+            feed.next_page()
+        else:
+            fetch_all(feed)
     except urllib.error.HTTPError as e:
         sys.exit(f"error: HTTP {e.code} from Patreon ({e.reason}). "
                  "The endpoint may be rate-limited or behind a bot check.")
     except urllib.error.URLError as e:
         sys.exit(f"error: network problem: {e.reason}")
 
-    if not posts:
+    if not feed.posts:
         sys.exit("No posts returned.")
-    annotate_series(posts, custom_rx)
-    history = None
-    if not args.no_history:
-        snap = snapshot_path(campaign_id)
-        prev = load_snapshot(snap)
-        history = diff_history(prev, posts)
-        save_snapshot(snap, posts, prev, history)
-        if prev is None:
-            log("First run for this creator: snapshot saved, changes will show up next time.")
-    posts = filter_posts(posts, args)
-    if not posts:
-        sys.exit("No posts match your filters.")
+    snap = None if args.no_history else snapshot_path(campaign_id)
+    prev = load_snapshot(snap) if snap else None
 
-    camp = meta.get("campaign", {})
-    user = meta.get("user", {})
+    def process(loaded, partial=False):
+        """Series, change tracking and filters over everything loaded so far."""
+        annotate_series(loaded, custom_rx)
+        history = diff_history(prev, loaded, partial)
+        return filter_posts(loaded, args), history
+
+    def remember(loaded, history):
+        if snap:
+            save_snapshot(snap, loaded, prev, history)
+            if prev is None:
+                log("First run for this creator: snapshot saved, changes will show up next time.")
+
+    camp = feed.meta.get("campaign", {})
+    user = feed.meta.get("user", {})
     name = camp.get("name") or user.get("full_name") or chosen_name or vanity or f"Campaign {campaign_id}"
     slug = re.sub(r"[^\w-]+", "_", vanity or campaign_id)
 
-    want_json = args.json is not None
-    want_html = args.html is not None or args.open
+    loaded = list(feed.posts)
+    posts, history = process(loaded, partial=streaming and not feed.exhausted)
+    if streaming and not feed.done:
+        view = SearchView(posts, name, history=history, sort=args.sort, top=args.top,
+                          loader=BackgroundLoader(feed), process=process)
+        try:
+            run_interactive(view)
+        finally:  # remember whatever was loaded, however the screen was left
+            view.loader.stop()
+            view.collect()
+            remember(view.all_posts,
+                     diff_history(prev, view.all_posts, partial=not view.exhausted))
+        return
+    remember(loaded, history)
+    if not posts:
+        sys.exit("No posts match your filters.")
 
     if want_json:
         json_path = args.json or f"{slug}_posts.json"
@@ -2132,7 +2336,6 @@ def main():
             w.writerows(posts)
         log(f"Saved CSV  -> {args.csv}")
 
-    interactive = live and can_interact() and not args.no_table
     if args.interactive and not can_interact():
         log("warning: -i needs an interactive terminal; showing the dashboard instead.")
     if not args.no_table and not interactive:
