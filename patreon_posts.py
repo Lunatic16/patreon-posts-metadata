@@ -31,7 +31,7 @@ Creator list keys:
 Post search keys:
     type to filter    up/down, PgUp/PgDn, Home/End move    Enter details
     Ctrl-O open in browser    Tab change sort    Ctrl-W/Ctrl-U delete word/all
-    Esc clear search, then quit    Ctrl-C quit
+    Esc clear search, then back to the creator list (or quit)    Ctrl-C quit
     Ctrl-R retry if loading older posts failed
 
 The post search opens as soon as the first page arrives and keeps loading older
@@ -1725,10 +1725,11 @@ class SearchView:
     """State and drawing for the post search screen."""
 
     def __init__(self, posts, name, history=None, sort="date", top=None,
-                 loader=None, process=None):
+                 loader=None, process=None, can_go_back=False):
         """With a `loader`, more posts arrive while the screen is open. `process` turns
         everything loaded so far into (posts to search, history)."""
         self.top = top if top and top > 0 else None  # most results to list
+        self.can_go_back, self.back = can_go_back, False  # back: return to the creator list
         self.loader, self.process = loader, process
         self.all_posts = list(loader.feed.posts) if loader else []  # before the filters
         self.loading = bool(loader and not loader.feed.done)
@@ -1848,6 +1849,7 @@ class SearchView:
         before = self.query
         if key == "esc":
             if not self.query:
+                self.back = self.can_go_back
                 return False
             self.query = ""
         elif key in moves:
@@ -1985,7 +1987,8 @@ class SearchView:
         table = table[:height]
         lines += table + [""] * (height - len(table)) + preview
         lines.append(self._footer(
-            "↑↓ move · enter details · ^O open · tab sort · ^U clear · esc clear/quit", width))
+            "↑↓ move · enter details · ^O open · tab sort · ^U clear · esc clear/"
+            + ("back" if self.can_go_back else "quit"), width))
         return lines[:rows], cursor
 
     def _preview(self, width):
@@ -2205,148 +2208,156 @@ def main():
         except re.error as e:
             ap.error(f"bad --series-regex: {e}")
 
-    chosen_name = None
-    if pick:
-        picker = CreatorPicker(" ".join(args.target).strip())
+    def show_creator(campaign_id, vanity, chosen_name):
+        """Fetch and show one creator. True if the user asked to go back to the list."""
+        try:
+            if not campaign_id:
+                if not vanity:
+                    sys.exit("error: could not determine a creator from that input; pass a campaign ID")
+                campaign_id = resolve_campaign_id(vanity)
+            if not campaign_id:
+                sys.exit(
+                    "error: could not find the campaign ID automatically.\n"
+                    "Open the creator page, view source, search for 'campaign_id', and pass it directly."
+                )
+            log(f"Campaign ID: {campaign_id}")
+            want_json = args.json is not None
+            want_html = args.html is not None or args.open
+            interactive = live and can_interact() and not args.no_table
+            # exports are written from a finished fetch, so only a pure search loads as it goes
+            streaming = interactive and not (want_json or want_html or args.csv)
+            if args.max is None:
+                fetch_limit = None if streaming else 100
+            else:
+                fetch_limit = args.max or None
+            filtered = args.search or args.type or args.since or args.series
+            if args.latest and args.latest > 0 and not filtered:
+                # no filters: --latest N only needs the N newest posts fetched
+                fetch_limit = min(fetch_limit or args.latest, args.latest)
+
+            def enough(loaded):
+                """With no limit, stop once older pages can't change the filtered result."""
+                if args.since and (loaded[-1]["published_at"] or "9")[:10] < args.since:
+                    return True
+                return bool(args.latest and args.latest > 0 and not args.series
+                            and len(filter_posts(loaded, args)) >= args.latest)
+
+            feed = PostFeed(campaign_id, fetch_limit, args.delay,
+                            enough=None if fetch_limit else enough)
+            if streaming:
+                log("Fetching the newest posts...")
+                feed.next_page()
+            else:
+                fetch_all(feed)
+        except urllib.error.HTTPError as e:
+            sys.exit(f"error: HTTP {e.code} from Patreon ({e.reason}). "
+                     "The endpoint may be rate-limited or behind a bot check.")
+        except urllib.error.URLError as e:
+            sys.exit(f"error: network problem: {e.reason}")
+
+        if not feed.posts:
+            sys.exit("No posts returned.")
+        snap = None if args.no_history else snapshot_path(campaign_id)
+        prev = load_snapshot(snap) if snap else None
+
+        def process(loaded, partial=False):
+            """Series, change tracking and filters over everything loaded so far."""
+            annotate_series(loaded, custom_rx)
+            history = diff_history(prev, loaded, partial)
+            return filter_posts(loaded, args), history
+
+        def remember(loaded, history):
+            if snap:
+                save_snapshot(snap, loaded, prev, history)
+                if prev is None:
+                    log("First run for this creator: snapshot saved, changes will show up next time.")
+
+        camp = feed.meta.get("campaign", {})
+        user = feed.meta.get("user", {})
+        name = camp.get("name") or user.get("full_name") or chosen_name or vanity or f"Campaign {campaign_id}"
+        slug = re.sub(r"[^\w-]+", "_", vanity or campaign_id)
+
+        loaded = list(feed.posts)
+        posts, history = process(loaded, partial=streaming and not feed.exhausted)
+        if streaming and not feed.done:
+            view = SearchView(posts, name, history=history, sort=args.sort, top=args.top,
+                              loader=BackgroundLoader(feed), process=process,
+                              can_go_back=pick)
+            try:
+                run_interactive(view)
+            finally:  # remember whatever was loaded, however the screen was left
+                view.loader.stop()
+                view.collect()
+                remember(view.all_posts,
+                         diff_history(prev, view.all_posts, partial=not view.exhausted))
+            return view.back
+        remember(loaded, history)
+        if not posts:
+            sys.exit("No posts match your filters.")
+
+        if want_json:
+            json_path = args.json or f"{slug}_posts.json"
+            Path(json_path).write_text(
+                json.dumps(
+                    {
+                        "creator": name,
+                        "campaign_id": campaign_id,
+                        "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                        "count": len(posts),
+                        "history": history_brief(history),
+                        "series_summary": series_summary(posts),
+                        "posts": posts,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            log(f"Saved JSON -> {json_path}")
+
+        if want_html:
+            html_path = args.html or f"{slug}_posts.html"
+            sub = f"{len(posts)} posts · fetched {datetime.now().strftime('%b %d, %Y')}"
+            write_html(posts, name, sub, html_path,
+                       {"campaign_id": campaign_id, "history": history_brief(history)})
+            log(f"Saved HTML -> {html_path}")
+
+        if args.csv:
+            fields = ["id", "published_local", "weekday", "type", "title", "likes", "comments",
+                      "is_public", "min_tier_usd", "series", "likes_delta", "comments_delta", "url"]
+            with open(args.csv, "w", newline="", encoding="utf-8") as fh:
+                w = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
+                w.writeheader()
+                w.writerows(posts)
+            log(f"Saved CSV  -> {args.csv}")
+
+        if args.interactive and not can_interact():
+            log("warning: -i needs an interactive terminal; showing the dashboard instead.")
+        if not args.no_table and not interactive:
+            print_terminal(posts, name, rows=args.top, history=history)
+
+        if want_html and args.open:
+            webbrowser.open(Path(html_path).resolve().as_uri())
+
+        if interactive:
+            view = SearchView(posts, name, history=history, sort=args.sort, top=args.top,
+                              can_go_back=pick)
+            run_interactive(view)
+            return view.back
+
+    if not pick:
+        campaign_id, vanity = parse_target(args.target[0])
+        show_creator(campaign_id, vanity, None)
+        return
+    picker = CreatorPicker(" ".join(args.target).strip())
+    while True:  # Esc in a creator's posts comes back here, with the list as it was
+        picker.result = None
         run_interactive(picker)
         if not picker.result:
             return
-        campaign_id, vanity = picker.result["id"], picker.result["vanity"]
-        chosen_name = picker.result["name"]
-        log(f"Selected: {one_line(chosen_name)}")
-    else:
-        campaign_id, vanity = parse_target(args.target[0])
-    try:
-        if not campaign_id:
-            if not vanity:
-                sys.exit("error: could not determine a creator from that input; pass a campaign ID")
-            campaign_id = resolve_campaign_id(vanity)
-        if not campaign_id:
-            sys.exit(
-                "error: could not find the campaign ID automatically.\n"
-                "Open the creator page, view source, search for 'campaign_id', and pass it directly."
-            )
-        log(f"Campaign ID: {campaign_id}")
-        want_json = args.json is not None
-        want_html = args.html is not None or args.open
-        interactive = live and can_interact() and not args.no_table
-        # exports are written from a finished fetch, so only a pure search loads as it goes
-        streaming = interactive and not (want_json or want_html or args.csv)
-        if args.max is None:
-            fetch_limit = None if streaming else 100
-        else:
-            fetch_limit = args.max or None
-        filtered = args.search or args.type or args.since or args.series
-        if args.latest and args.latest > 0 and not filtered:
-            # no filters: --latest N only needs the N newest posts fetched
-            fetch_limit = min(fetch_limit or args.latest, args.latest)
-
-        def enough(loaded):
-            """With no limit, stop once older pages can't change the filtered result."""
-            if args.since and (loaded[-1]["published_at"] or "9")[:10] < args.since:
-                return True
-            return bool(args.latest and args.latest > 0 and not args.series
-                        and len(filter_posts(loaded, args)) >= args.latest)
-
-        feed = PostFeed(campaign_id, fetch_limit, args.delay,
-                        enough=None if fetch_limit else enough)
-        if streaming:
-            log("Fetching the newest posts...")
-            feed.next_page()
-        else:
-            fetch_all(feed)
-    except urllib.error.HTTPError as e:
-        sys.exit(f"error: HTTP {e.code} from Patreon ({e.reason}). "
-                 "The endpoint may be rate-limited or behind a bot check.")
-    except urllib.error.URLError as e:
-        sys.exit(f"error: network problem: {e.reason}")
-
-    if not feed.posts:
-        sys.exit("No posts returned.")
-    snap = None if args.no_history else snapshot_path(campaign_id)
-    prev = load_snapshot(snap) if snap else None
-
-    def process(loaded, partial=False):
-        """Series, change tracking and filters over everything loaded so far."""
-        annotate_series(loaded, custom_rx)
-        history = diff_history(prev, loaded, partial)
-        return filter_posts(loaded, args), history
-
-    def remember(loaded, history):
-        if snap:
-            save_snapshot(snap, loaded, prev, history)
-            if prev is None:
-                log("First run for this creator: snapshot saved, changes will show up next time.")
-
-    camp = feed.meta.get("campaign", {})
-    user = feed.meta.get("user", {})
-    name = camp.get("name") or user.get("full_name") or chosen_name or vanity or f"Campaign {campaign_id}"
-    slug = re.sub(r"[^\w-]+", "_", vanity or campaign_id)
-
-    loaded = list(feed.posts)
-    posts, history = process(loaded, partial=streaming and not feed.exhausted)
-    if streaming and not feed.done:
-        view = SearchView(posts, name, history=history, sort=args.sort, top=args.top,
-                          loader=BackgroundLoader(feed), process=process)
-        try:
-            run_interactive(view)
-        finally:  # remember whatever was loaded, however the screen was left
-            view.loader.stop()
-            view.collect()
-            remember(view.all_posts,
-                     diff_history(prev, view.all_posts, partial=not view.exhausted))
-        return
-    remember(loaded, history)
-    if not posts:
-        sys.exit("No posts match your filters.")
-
-    if want_json:
-        json_path = args.json or f"{slug}_posts.json"
-        Path(json_path).write_text(
-            json.dumps(
-                {
-                    "creator": name,
-                    "campaign_id": campaign_id,
-                    "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                    "count": len(posts),
-                    "history": history_brief(history),
-                    "series_summary": series_summary(posts),
-                    "posts": posts,
-                },
-                indent=2,
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
-        log(f"Saved JSON -> {json_path}")
-
-    if want_html:
-        html_path = args.html or f"{slug}_posts.html"
-        sub = f"{len(posts)} posts · fetched {datetime.now().strftime('%b %d, %Y')}"
-        write_html(posts, name, sub, html_path,
-                   {"campaign_id": campaign_id, "history": history_brief(history)})
-        log(f"Saved HTML -> {html_path}")
-
-    if args.csv:
-        fields = ["id", "published_local", "weekday", "type", "title", "likes", "comments",
-                  "is_public", "min_tier_usd", "series", "likes_delta", "comments_delta", "url"]
-        with open(args.csv, "w", newline="", encoding="utf-8") as fh:
-            w = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
-            w.writeheader()
-            w.writerows(posts)
-        log(f"Saved CSV  -> {args.csv}")
-
-    if args.interactive and not can_interact():
-        log("warning: -i needs an interactive terminal; showing the dashboard instead.")
-    if not args.no_table and not interactive:
-        print_terminal(posts, name, rows=args.top, history=history)
-
-    if want_html and args.open:
-        webbrowser.open(Path(html_path).resolve().as_uri())
-
-    if interactive:
-        run_interactive(SearchView(posts, name, history=history, sort=args.sort, top=args.top))
-
+        log(f"Selected: {one_line(picker.result['name'])}")
+        if not show_creator(picker.result["id"], picker.result["vanity"], picker.result["name"]):
+            return
 
 if __name__ == "__main__":
     try:
