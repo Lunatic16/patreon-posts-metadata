@@ -118,7 +118,7 @@ If loading fails partway, for example from rate limiting, the posts already load
 | `Ctrl-O` | Open in your browser | Open in your browser |
 | `Tab` / `Shift-Tab` | Cycle sort: date, likes, comments, gain | |
 | `Backspace` `Ctrl-W` `Ctrl-U` | Delete a character, a word, everything | `Backspace` goes back |
-| `Esc` | Clear the search, or quit if it is empty | Go back |
+| `Esc` | Clear the search, then go back to the creator list (or quit, if you gave a creator URL or ID) | Go back |
 | `Ctrl-R` | Retry if loading failed | Retry if loading failed |
 | `Ctrl-C` | Quit | Quit |
 
